@@ -1,0 +1,6 @@
+{
+  "name": "Robo Baby AI",
+  "description": "مساعد روبوت طفل ذكي ثلاثي الأبعاد يتحدث ويتحرك ويتفاعل بالصوت والبحث المباشر واللهجات العربية.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
