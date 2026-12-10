@@ -35,6 +35,7 @@ import {
 import type {
   AnimationState,
   ChatMessage,
+  CompanionPersona,
   ConversationSummary,
   EmotionState,
   RobotStateMode,
@@ -90,6 +91,14 @@ export default function App() {
   const [saveMemory, setSaveMemory] = useState(true);
 
   const [settings, setSettings] = useState<UserSettings>(() => loadLocalSettings());
+  const [persona, setPersona] = useState<CompanionPersona>(() => {
+    try {
+      const saved = localStorage.getItem('robo_baby_persona_v1');
+      return saved === 'man' ? 'man' : 'kid';
+    } catch {
+      return 'kid';
+    }
+  });
   const [animation, setAnimation] = useState<AnimationState>('idle');
   const [emotion, setEmotion] = useState<EmotionState>('neutral');
   const [robotMode, setRobotMode] = useState<RobotStateMode>('idle');
@@ -172,6 +181,27 @@ export default function App() {
       });
     },
     [user]
+  );
+
+  const handleSelectPersona = useCallback(
+    (nextPersona: CompanionPersona) => {
+      setPersona(nextPersona);
+      try {
+        localStorage.setItem('robo_baby_persona_v1', nextPersona);
+      } catch {
+        // Ignore storage quota errors
+      }
+      const nextVoiceId: VoiceId = nextPersona === 'kid' ? 'child_boy' : 'young_man';
+      const preset = getVoicePreset(nextVoiceId);
+      handleUpdateSettings({
+        voiceId: nextVoiceId,
+        speechPitch: preset.defaultPitch,
+        speechRate: preset.defaultRate,
+      });
+      setAnimation(nextPersona === 'kid' ? 'waving' : 'standing');
+      setEmotion('happy');
+    },
+    [handleUpdateSettings]
   );
 
   const handleExportReady = useCallback((fn: () => Promise<void>) => {
@@ -693,7 +723,9 @@ export default function App() {
             accentColor: settings.accentColor,
             eyeColor: settings.eyeColor,
           }}
+          persona={persona}
           ecoMode={settings.ecoMode}
+          networkTier={networkTier}
           moveTarget={moveTarget}
           analyserNode={audioEngine.analyserNode}
           isSpeaking={audioEngine.isSpeaking}
@@ -704,12 +736,48 @@ export default function App() {
       {/* Measured Contrast Scrim Behind Lower Text & Controls */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-x-0 bottom-0 z-10 h-[56vh] bg-gradient-to-t from-black/82 via-black/40 to-transparent"
+        className="pointer-events-none fixed inset-0 z-10"
+        style={{
+          background:
+            'linear-gradient(transparent 55%, rgba(0,0,0,0.35) 80%, rgba(0,0,0,0.85))',
+        }}
       />
 
-      {/* Offline / Error Status Notice (Top-Center Only When Active) */}
+      {/* Top Persona Switcher (طفل | شاب) */}
+      <div
+        role="group"
+        aria-label="اختيار الرفيق"
+        className="fixed top-3.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 p-1 rounded-[22px] bg-[#121418]/75 backdrop-blur-md border border-white/10 shadow-lg"
+      >
+        <button
+          type="button"
+          aria-pressed={persona === 'kid'}
+          onClick={() => handleSelectPersona('kid')}
+          className={`px-[18px] py-[7px] rounded-[18px] text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2 ${
+            persona === 'kid'
+              ? 'bg-[#1f8bff] text-white'
+              : 'text-white/75 hover:text-white'
+          }`}
+        >
+          طفل
+        </button>
+        <button
+          type="button"
+          aria-pressed={persona === 'man'}
+          onClick={() => handleSelectPersona('man')}
+          className={`px-[18px] py-[7px] rounded-[18px] text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2 ${
+            persona === 'man'
+              ? 'bg-[#1f8bff] text-white'
+              : 'text-white/75 hover:text-white'
+          }`}
+        >
+          شاب
+        </button>
+      </div>
+
+      {/* Offline / Error Status Notice (Top-Center Below Switcher Only When Active) */}
       {(!isOnline || errorBanner) && (
-        <div className="fixed top-4 inset-x-0 z-30 mx-auto max-w-md px-4">
+        <div className="fixed top-16 inset-x-0 z-30 mx-auto max-w-md px-4">
           <div
             role="status"
             className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl border border-amber-500/40 bg-[#1a1508]/95 text-amber-200 text-xs shadow-xl"
@@ -853,37 +921,39 @@ export default function App() {
       )}
 
       {/* Centered Reference UI Overlay Stack */}
-      <main className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center px-4 pb-5 sm:pb-6">
+      <main className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center px-4 pb-4 sm:pb-5">
         {/* Centered Greeting / Live Companion Text */}
-        <div className="pointer-events-auto w-full max-w-[440px] text-center mb-5 select-text">
+        <div className="pointer-events-auto w-full max-w-[460px] text-center mb-5 select-text">
           {showInitialGreeting ? (
             <>
-              <h1 className="text-[27px] sm:text-[32px] font-bold text-white tracking-tight leading-snug drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+              <h1 className="text-[22px] sm:text-[26px] font-bold text-white tracking-tight leading-snug drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
                 مرحباً يا صديقي!
               </h1>
-              <p className="mt-1 text-sm sm:text-base font-medium text-white/92 drop-shadow-[0_1px_8px_rgba(0,0,0,0.9)]">
+              <p className="mt-1.5 text-[15px] font-medium text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
                 أنا هنا، ماذا تريد أن نفعل اليوم؟
               </p>
             </>
           ) : isSending || audioEngine.isRecording || audioEngine.isLiveConnected || audioEngine.isTranscribing ? (
             <>
-              <h1 className="text-xl sm:text-2xl font-bold text-white leading-snug drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+              <h1 className="text-[22px] sm:text-[24px] font-bold text-white leading-snug drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
                 {audioEngine.isTranscribing
                   ? 'جاري فهم كلامك...'
-                  : audioEngine.isLiveConnected
-                    ? 'محادثة صوتية مباشرة'
-                    : MODE_LABELS[robotMode]}
+                  : audioEngine.isRecording
+                    ? 'أنا أستمع إليك...'
+                    : audioEngine.isLiveConnected
+                      ? 'محادثة صوتية مباشرة'
+                      : MODE_LABELS[robotMode]}
               </h1>
-              <p className="mt-1 text-xs sm:text-sm font-medium text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.9)]">
+              <p className="mt-1.5 text-[14px] font-medium text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
                 {currentAnimLabel} · {currentVoiceLabel}
               </p>
             </>
           ) : lastAssistantMessage ? (
             <div className="space-y-1.5">
-              <p className="text-sm sm:text-base font-semibold text-white line-clamp-2 leading-relaxed drop-shadow-[0_2px_10px_rgba(0,0,0,0.95)]">
+              <p className="text-[15px] sm:text-base font-semibold text-white line-clamp-2 leading-relaxed drop-shadow-[0_1px_8px_rgba(0,0,0,0.85)]">
                 {lastAssistantMessage.text}
               </p>
-              <div className="flex items-center justify-center gap-3 text-xs text-white/85 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
+              <div className="flex items-center justify-center gap-3 text-xs text-white/80 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)]">
                 <button
                   type="button"
                   onClick={() => handleReplayMessage(lastAssistantMessage)}
@@ -903,7 +973,7 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <p className="text-base font-semibold text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+            <p className="text-[15px] font-semibold text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
               {MODE_LABELS[robotMode]} · {currentAnimLabel}
             </p>
           )}
@@ -912,24 +982,23 @@ export default function App() {
         {/* Three Primary Circular Controls (Speaker | Bright Blue Mic | Keyboard) */}
         <div
           dir="ltr"
-          className="pointer-events-auto flex items-center justify-center gap-6 mb-5"
+          className="pointer-events-auto flex items-center justify-center gap-6 mb-3.5"
         >
           {/* Left Circle: Speaker Mute/Unmute */}
           <button
             type="button"
             onClick={audioEngine.toggleMute}
+            aria-pressed={!audioEngine.isMuted}
             aria-label={audioEngine.isMuted ? 'تفعيل الصوت التلقائي' : 'كتم الصوت التلقائي'}
             title={audioEngine.isMuted ? 'تفعيل الصوت' : 'كتم الصوت'}
-            className={`w-12 h-12 rounded-full flex items-center justify-center shadow-lg transition-transform active:scale-95 ${
-              audioEngine.isMuted
-                ? 'bg-amber-500 text-slate-950'
-                : 'bg-[#252d38]/88 hover:bg-[#323c4a] text-white'
+            className={`w-[62px] h-[62px] sm:w-[68px] sm:h-[68px] rounded-full bg-[#283446]/88 hover:bg-[#334257] text-white flex items-center justify-center shadow-lg transition-all active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-3 ${
+              audioEngine.isMuted ? 'opacity-50' : 'opacity-100'
             }`}
           >
             {audioEngine.isMuted ? (
-              <VolumeX className="w-5 h-5" />
+              <VolumeX className="w-[26px] h-[26px]" />
             ) : (
-              <Volume2 className="w-5 h-5" />
+              <Volume2 className="w-[26px] h-[26px]" />
             )}
           </button>
 
@@ -945,25 +1014,26 @@ export default function App() {
               }
             }}
             disabled={audioEngine.isTranscribing}
+            aria-pressed={audioEngine.isRecording || audioEngine.isLiveConnected}
             aria-label={
               audioEngine.isSpeaking
                 ? 'إيقاف الصوت'
                 : audioEngine.isRecording
                   ? 'إيقاف التسجيل'
-                  : 'تحدث بالميكروفون'
+                  : 'ابدأ التحدث'
             }
-            className={`w-[66px] h-[66px] rounded-full flex items-center justify-center shadow-xl transition-transform active:scale-95 ${
+            className={`w-[82px] h-[82px] sm:w-[90px] sm:h-[90px] rounded-full flex items-center justify-center shadow-xl transition-transform active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-3 ${
               audioEngine.isSpeaking
                 ? 'bg-amber-400 text-slate-950'
-                : audioEngine.isRecording
-                  ? 'bg-emerald-500 text-slate-950'
-                  : 'bg-[#1688f7] hover:bg-[#2a96ff] text-white'
+                : audioEngine.isRecording || audioEngine.isLiveConnected
+                  ? 'bg-[#1f8bff] text-white mic-live-pulse'
+                  : 'bg-[#1f8bff] hover:bg-[#3497ff] text-white'
             }`}
           >
             {audioEngine.isSpeaking ? (
-              <Square className="w-6 h-6" />
+              <Square className="w-8 h-8" />
             ) : (
-              <Mic className="w-7 h-7" />
+              <Mic className="w-[34px] h-[34px]" />
             )}
           </button>
 
@@ -974,21 +1044,21 @@ export default function App() {
               setDockCollapsed(false);
               window.setTimeout(() => textInputRef.current?.focus(), 40);
             }}
-            aria-label="الكتابة بلوحة المفاتيح"
-            title="الكتابة بلوحة المفاتيح"
-            className="w-12 h-12 rounded-full bg-[#252d38]/88 hover:bg-[#323c4a] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95"
+            aria-label="لوحة المفاتيح"
+            title="لوحة المفاتيح"
+            className="w-[62px] h-[62px] sm:w-[68px] sm:h-[68px] rounded-full bg-[#283446]/88 hover:bg-[#334257] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-3"
           >
-            <Keyboard className="w-5 h-5" />
+            <Keyboard className="w-[26px] h-[26px]" />
           </button>
         </div>
 
         {/* Secondary Row: Conversation (Right in RTL) | Down Arrow | Settings (Left in RTL) */}
-        <div className="pointer-events-auto w-full max-w-[420px] flex items-center justify-between px-5 mb-3.5">
+        <div className="pointer-events-auto w-full max-w-[460px] flex items-center justify-between px-7 sm:px-9 mb-3.5 text-[15px] text-white/75">
           <button
             type="button"
             onClick={() => setShowTranscript((v) => !v)}
             aria-label="عرض سجل المحادثة الحالية"
-            className="min-h-[40px] px-2 text-sm font-semibold text-white/95 hover:text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)] transition-colors whitespace-nowrap"
+            className="min-h-[44px] px-2 font-medium hover:text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] transition-colors whitespace-nowrap cursor-pointer"
           >
             المحادثة
           </button>
@@ -996,13 +1066,13 @@ export default function App() {
           <button
             type="button"
             onClick={() => setDockCollapsed((v) => !v)}
-            aria-label={dockCollapsed ? 'إظهار شريط الإدخال' : 'إخفاء شريط الإدخال'}
-            className="w-9 h-9 rounded-full bg-[#1a1f26]/88 hover:bg-[#2a313c] text-white flex items-center justify-center shadow-md transition-transform active:scale-95"
+            aria-label={dockCollapsed ? 'إظهار شريط الإدخال' : 'إخفاء'}
+            className="w-11 h-11 rounded-full bg-[#1e2024]/90 hover:bg-[#2b2e35] text-white flex items-center justify-center shadow-md transition-transform active:scale-95 cursor-pointer"
           >
             {dockCollapsed ? (
-              <ArrowUp className="w-4 h-4" />
+              <ArrowUp className="w-5 h-5" />
             ) : (
-              <ArrowDown className="w-4 h-4" />
+              <ArrowDown className="w-5 h-5" />
             )}
           </button>
 
@@ -1010,7 +1080,7 @@ export default function App() {
             type="button"
             onClick={() => setDrawerTab('appearance')}
             aria-label="إعدادات الشخصية والأداء"
-            className="min-h-[40px] px-2 text-sm font-semibold text-white/95 hover:text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)] transition-colors whitespace-nowrap"
+            className="min-h-[44px] px-2 font-medium hover:text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] transition-colors whitespace-nowrap cursor-pointer"
           >
             الإعدادات
           </button>
@@ -1018,13 +1088,14 @@ export default function App() {
 
         {/* Bottom Floating Dark Pill Input Bar */}
         {!dockCollapsed && (
-          <div className="pointer-events-auto relative w-full max-w-[430px]">
+          <div className="pointer-events-auto relative w-full max-w-[488px]">
             {/* + Quick Actions Popover */}
             {showPlusMenu && (
               <div
                 role="menu"
+                dir="rtl"
                 aria-label="خيارات إضافية"
-                className="absolute bottom-16 right-0 w-56 rounded-2xl border border-white/15 bg-[#151921]/96 p-1.5 shadow-2xl space-y-1 z-30"
+                className="absolute bottom-16 left-0 w-56 rounded-2xl border border-white/15 bg-[#151921]/96 backdrop-blur-md p-1.5 shadow-2xl space-y-1 z-30"
               >
                 <button
                   type="button"
@@ -1034,7 +1105,7 @@ export default function App() {
                   }}
                   className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-100 hover:bg-white/10 text-right"
                 >
-                  <ImagePlus className="w-4 h-4 text-[#1688f7]" />
+                  <ImagePlus className="w-4 h-4 text-[#1f8bff]" />
                   <span>إرفاق صورة للتحليل</span>
                 </button>
                 <button
@@ -1110,39 +1181,41 @@ export default function App() {
               aria-label="اختيار صورة للتحليل"
             />
 
-            {/* Main Dark Pill Bar */}
+            {/* Main Dark Pill Bar (matches attached .bar layout: + | input | mic | wave/send) */}
             <form
+              dir="ltr"
               onSubmit={(e) => {
                 e.preventDefault();
                 processUserMessage(inputText, webSearchMode, false);
               }}
-              className="flex items-center gap-1.5 rounded-full bg-[#14171d]/92 border border-white/12 px-2.5 py-1.5 shadow-2xl"
+              className="flex items-center gap-3 h-[58px] rounded-[29px] bg-[#121418]/92 backdrop-blur-md border border-white/10 pl-3.5 pr-1.5 shadow-2xl"
             >
-              {/* Rightmost Plus (+) Button */}
+              {/* Left Plus (+) Button */}
               <button
                 type="button"
                 onClick={() => setShowPlusMenu((v) => !v)}
-                aria-label="إرفاق صورة أو خيارات إضافية"
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+                aria-label="إضافة"
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
                   showPlusMenu || webSearchMode
-                    ? 'bg-[#1688f7]/25 text-[#4da6ff]'
-                    : 'text-white/90 hover:bg-white/10'
+                    ? 'bg-[#1f8bff]/25 text-[#4da6ff]'
+                    : 'text-white hover:bg-white/10'
                 }`}
               >
-                <Plus className="w-5 h-5" />
+                <Plus className="w-[26px] h-[26px]" />
               </button>
 
-              {/* Text Input */}
+              {/* RTL Text Input */}
               <input
                 ref={textInputRef}
                 type="text"
+                dir="rtl"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 placeholder={
-                  webSearchMode ? 'ابحث في الإنترنت واسألني...' : 'اسألني أي شيء...'
+                  webSearchMode ? 'ابحث في الإنترنت واسألني...' : 'اسأل أي شيء'
                 }
-                aria-label="اكتب رسالة أو سؤالاً للرفيق الذكي"
-                className="flex-1 min-w-0 bg-transparent px-2 py-2 text-sm text-white placeholder:text-slate-400 focus:outline-none text-right"
+                aria-label="اكتب سؤالك"
+                className="flex-1 min-w-0 bg-transparent px-1 py-2 text-[17px] text-white placeholder:text-white/50 focus:outline-none text-right"
               />
 
               {/* Live Mic Mute Toggle (Shown during active Live stream) */}
@@ -1151,16 +1224,16 @@ export default function App() {
                   type="button"
                   onClick={() => audioEngine.setMicMuted(!audioEngine.micMuted)}
                   aria-label={audioEngine.micMuted ? 'إلغاء كتم الميكروفون' : 'كتم الميكروفون'}
-                  className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                  className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 cursor-pointer ${
                     audioEngine.micMuted
                       ? 'bg-amber-500 text-slate-950'
                       : 'text-white hover:bg-white/10'
                   }`}
                 >
                   {audioEngine.micMuted ? (
-                    <MicOff className="w-4 h-4" />
+                    <MicOff className="w-5 h-5" />
                   ) : (
-                    <Mic className="w-4 h-4" />
+                    <Mic className="w-5 h-5" />
                   )}
                 </button>
               )}
@@ -1173,34 +1246,34 @@ export default function App() {
                   audioEngine.startRecording();
                 }}
                 disabled={audioEngine.isTranscribing}
-                aria-label="الإدخال الصوتي السريع"
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+                aria-label="إدخال صوتي"
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
                   audioEngine.isRecording
                     ? 'text-emerald-400 bg-emerald-500/15'
-                    : 'text-white/90 hover:bg-white/10'
+                    : 'text-white hover:bg-white/10'
                 }`}
               >
-                <Mic className="w-[18px] h-[18px]" />
+                <Mic className="w-6 h-6" />
               </button>
 
-              {/* Leftmost Blue Action Button: Stop Speech | Send Message | Live Voice Mode */}
+              {/* Rightmost Blue Action Button: Stop Speech | Send Message | Live Voice Mode */}
               {audioEngine.isSpeaking ? (
                 <button
                   type="button"
                   onClick={audioEngine.stopSpeaking}
                   aria-label="مقاطعة وإيقاف الصوت"
-                  className="w-10 h-10 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center hover:bg-amber-300 transition-colors shrink-0"
+                  className="w-[46px] h-[46px] rounded-full bg-amber-400 text-slate-950 flex items-center justify-center hover:bg-amber-300 transition-colors shrink-0 cursor-pointer"
                 >
-                  <Square className="w-4 h-4" />
+                  <Square className="w-5 h-5" />
                 </button>
               ) : inputText.trim() || pendingImage ? (
                 <button
                   type="submit"
                   disabled={isSending}
                   aria-label="إرسال"
-                  className="w-10 h-10 rounded-full bg-[#1688f7] text-white flex items-center justify-center hover:bg-[#2a96ff] disabled:opacity-50 transition-colors shrink-0"
+                  className="w-[46px] h-[46px] rounded-full bg-[#1f8bff] text-white flex items-center justify-center hover:bg-[#3497ff] disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
                 >
-                  <Send className="w-4 h-4" />
+                  <Send className="w-5 h-5" />
                 </button>
               ) : (
                 <button
@@ -1212,17 +1285,17 @@ export default function App() {
                   disabled={audioEngine.isLiveConnecting}
                   aria-label={
                     audioEngine.isLiveConnected
-                      ? 'إنهاء البث الصوتي المباشر'
-                      : 'بدء محادثة صوتية مباشرة Live'
+                      ? 'إنهاء وضع الصوت المباشر'
+                      : 'وضع الصوت'
                   }
-                  title="محادثة صوتية مباشرة Live"
-                  className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+                  title="وضع الصوت المباشر Live"
+                  className={`w-[46px] h-[46px] rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
                     audioEngine.isLiveConnected
                       ? 'bg-rose-500 text-white'
-                      : 'bg-[#1688f7] hover:bg-[#2a96ff] text-white'
+                      : 'bg-[#1f8bff] hover:bg-[#3497ff] text-white'
                   }`}
                 >
-                  <AudioLines className="w-5 h-5" />
+                  <AudioLines className="w-6 h-6" />
                 </button>
               )}
             </form>

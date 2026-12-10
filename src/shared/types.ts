@@ -69,6 +69,8 @@ export type LanguageId =
 
 export type OutfitId = 'classic' | 'explorer' | 'astronaut' | 'hoodie' | 'royal';
 
+export type CompanionPersona = 'kid' | 'man';
+
 export type RobotStateMode =
   | 'idle'
   | 'listening'

@@ -5,6 +5,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
 import type {
   AnimationState,
+  CompanionPersona,
   EmotionState,
   NetworkTier,
   RobotAppearance,
@@ -19,6 +20,7 @@ interface RobotStageProps {
   emotion: EmotionState;
   robotMode: RobotStateMode;
   appearance: RobotAppearance;
+  persona?: CompanionPersona;
   ecoMode: boolean;
   networkTier?: NetworkTier;
   moveTarget: { x: number; z: number } | null;
@@ -152,6 +154,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
   emotion,
   robotMode,
   appearance,
+  persona = 'kid',
   ecoMode,
   networkTier = 'fast',
   moveTarget,
@@ -168,6 +171,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
     emotion,
     robotMode,
     appearance,
+    persona,
     ecoMode,
     networkTier,
     moveTarget,
@@ -179,6 +183,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
     emotion,
     robotMode,
     appearance,
+    persona,
     ecoMode,
     networkTier,
     moveTarget,
@@ -199,6 +204,13 @@ export const RobotStage: React.FC<RobotStageProps> = ({
       rigRef.current.applyAppearance(appearance);
     }
   }, [appearance]);
+
+  // Sync companion persona (kid / man) live without rebuilding scene
+  useEffect(() => {
+    if (rigRef.current) {
+      rigRef.current.applyPersona(persona);
+    }
+  }, [persona]);
 
   // Sync pixel ratio & particles when Eco Mode or Network Tier toggles
   useEffect(() => {
@@ -577,6 +589,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
 
     // Build Articulated 3D Boy Rig & Soft Contact Shadow
     const rig = createAnimeBoyRig(propsRef.current.appearance);
+    rig.applyPersona(propsRef.current.persona);
     rigRef.current = rig;
     scene.add(rig.root);
 
@@ -865,9 +878,58 @@ export const RobotStage: React.FC<RobotStageProps> = ({
         className="w-full h-full"
       />
       {webglError && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#070b14]/90 text-slate-200 p-6 text-center">
-          <div className="max-w-sm rounded-xl border border-slate-700 bg-slate-900 p-6">
-            <p className="text-base font-semibold">{webglError}</p>
+        <div
+          className="absolute inset-0 flex items-end justify-center overflow-hidden"
+          style={{
+            background:
+              'linear-gradient(#6f9bc4 0%, #c9d3d6 32%, #d9c9a6 40%, #6b7a52 41%, #4b5640 52%, #7a7568 53%, #5f5b52 100%)',
+          }}
+        >
+          <div
+            className={`mb-[190px] w-[min(74%,300px)] drop-shadow-[0_10px_18px_rgba(0,0,0,0.35)] ${
+              robotMode === 'listening' || isSpeaking ? 'svg-char-listening' : ''
+            }`}
+          >
+            {persona === 'kid' ? (
+              <svg viewBox="0 0 200 300" role="img" aria-label="رفيق بهيئة طفل" className="w-full h-auto block">
+                <path d="M36 300V246Q36 208 78 202H122Q164 208 164 246V300Z" fill="#2f9e8f" />
+                <rect x="88" y="168" width="24" height="40" rx="10" fill="#e9b78f" />
+                <path d="M78 202Q100 224 122 202" fill="#e9b78f" />
+                <path d="M78 202Q100 230 122 202" fill="none" stroke="#23786d" strokeWidth="5" strokeLinecap="round" />
+                <circle cx="47" cy="126" r="10" fill="#efc29b" />
+                <circle cx="153" cy="126" r="10" fill="#efc29b" />
+                <ellipse cx="100" cy="120" rx="53" ry="56" fill="#f4c9a5" />
+                <path d="M46 112Q44 58 100 54Q156 58 154 112Q146 88 124 86Q114 98 92 90Q66 88 46 112Z" fill="#7a4a26" />
+                <path d="M72 66Q64 50 82 52M118 58Q126 44 138 54" stroke="#7a4a26" strokeWidth="7" strokeLinecap="round" fill="none" />
+                <circle cx="79" cy="126" r="7.5" fill="#2a2118" />
+                <circle cx="121" cy="126" r="7.5" fill="#2a2118" />
+                <circle cx="81.5" cy="123.5" r="2.6" fill="#fff" />
+                <circle cx="123.5" cy="123.5" r="2.6" fill="#fff" />
+                <path d="M68 108Q79 102 90 108M110 108Q121 102 132 108" stroke="#7a4a26" strokeWidth="3.5" strokeLinecap="round" fill="none" />
+                <circle cx="66" cy="143" r="8" fill="#f29b8b" opacity=".55" />
+                <circle cx="134" cy="143" r="8" fill="#f29b8b" opacity=".55" />
+                <path className="svg-mouth" d="M88 147Q100 162 112 147Z" fill="#a8483f" stroke="#a8483f" strokeWidth="3" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 200 300" role="img" aria-label="رفيق بهيئة شاب" className="w-full h-auto block">
+                <path d="M14 300V250Q14 210 64 202H136Q186 210 186 250V300Z" fill="#3b5b92" />
+                <path d="M80 202L100 236L120 202Z" fill="#f2f2f2" />
+                <rect x="86" y="158" width="28" height="48" rx="11" fill="#d9a67c" />
+                <circle cx="54" cy="118" r="9" fill="#dfae85" />
+                <circle cx="146" cy="118" r="9" fill="#dfae85" />
+                <path d="M54 104Q54 62 100 62Q146 62 146 104V128Q146 174 100 180Q54 174 54 128Z" fill="#e6b48a" />
+                <path d="M50 112Q40 50 100 46Q160 50 150 112Q146 86 126 80Q96 70 70 84Q54 92 50 112Z" fill="#2b1d16" />
+                <path d="M70 76Q96 58 132 70" stroke="#3d2a20" strokeWidth="5" strokeLinecap="round" fill="none" />
+                <ellipse cx="80" cy="121" rx="6" ry="6.5" fill="#231a14" />
+                <ellipse cx="120" cy="121" rx="6" ry="6.5" fill="#231a14" />
+                <circle cx="82" cy="118.8" r="2.2" fill="#fff" />
+                <circle cx="122" cy="118.8" r="2.2" fill="#fff" />
+                <path d="M66 106Q80 98 93 105M107 105Q120 98 134 106" stroke="#2b1d16" strokeWidth="5" strokeLinecap="round" fill="none" />
+                <path d="M100 124V143Q96 148 102 148" stroke="#c98f66" strokeWidth="3" strokeLinecap="round" fill="none" />
+                <path d="M70 150Q100 150 130 150Q128 178 100 178Q72 178 70 150Z" fill="#2b1d16" opacity=".18" />
+                <path className="svg-mouth" d="M86 152Q100 167 114 152Z" fill="#a8483f" stroke="#a8483f" strokeWidth="3" strokeLinejoin="round" />
+              </svg>
+            )}
           </div>
         </div>
       )}

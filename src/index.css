@@ -39,6 +39,59 @@
   background: rgba(16, 20, 26, 0.5);
 }
 .robo-scroll::-webkit-scrollbar-thumb {
-  background: rgba(22, 136, 247, 0.45);
+  background: rgba(31, 139, 255, 0.45);
   border-radius: 9999px;
 }
+
+@keyframes micLivePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(31, 139, 255, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 18px rgba(31, 139, 255, 0);
+  }
+}
+
+.mic-live-pulse {
+  animation: micLivePulse 1.4s ease-in-out infinite;
+}
+
+@keyframes svgCharBob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes svgCharTalk {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(1.7);
+  }
+}
+
+.svg-char-listening {
+  animation: svgCharBob 1.2s ease-in-out infinite;
+}
+
+.svg-char-listening .svg-mouth {
+  animation: svgCharTalk 0.45s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mic-live-pulse,
+  .svg-char-listening,
+  .svg-char-listening .svg-mouth {
+    animation: none;
+  }
+}
+

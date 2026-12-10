@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
-import type { EmotionState, OutfitId, RobotAppearance } from '../shared/types';
+import type { CompanionPersona, EmotionState, OutfitId, RobotAppearance } from '../shared/types';
 
 export interface RobotRig {
   root: THREE.Group;
@@ -43,6 +43,7 @@ export interface RobotRig {
   };
   outfits: Record<OutfitId, THREE.Group>;
   applyAppearance: (appearance: RobotAppearance) => void;
+  applyPersona: (persona: CompanionPersona) => void;
   updateFaceExpression: (
     emotion: EmotionState,
     lipOpen: number,
@@ -1030,6 +1031,17 @@ export function createAnimeBoyRig(initialAppearance: RobotAppearance): RobotRig 
 
   applyAppearance(initialAppearance);
 
+  const applyPersona = (persona: CompanionPersona) => {
+    if (persona === 'kid') {
+      root.scale.set(0.92, 0.87, 0.92);
+      headGroup.scale.set(1.09, 1.07, 1.09);
+    } else {
+      root.scale.set(1.0, 1.05, 1.0);
+      headGroup.scale.set(0.96, 0.99, 0.96);
+    }
+  };
+  applyPersona('kid');
+
   let smoothLip = 0;
   let smoothEyeScaleY = 1;
   let smoothBrowTilt = 0;
@@ -1207,6 +1219,7 @@ export function createAnimeBoyRig(initialAppearance: RobotAppearance): RobotRig 
     },
     outfits,
     applyAppearance,
+    applyPersona,
     updateFaceExpression,
     dispose,
   };

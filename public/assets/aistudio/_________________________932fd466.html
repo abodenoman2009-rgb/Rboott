@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>شاشة المحادثة الصوتية</title>
+<meta name="claude:search" content="شاشة محادثة صوتية بملء الشاشة لتطبيق مساعد ذكي، بخلفية صورة وتحيّة ترحيبية وأزرار صوت وميكروفون ولوحة مفاتيح وشريط إدخال سفلي. تشبه واجهة وضع الصوت في تطبيقات الدردشة. في المنتصف شخصية رفيق مرسومة بهيئة طفل أو شاب يمكن التبديل بينهما، وتتحرك عند الاستماع.">
+<style>
+:root{
+  --blue:#1f8bff; --btn:rgba(40,52,70,.88); --text:#fff; --muted:rgba(255,255,255,.72);
+  --bar:rgba(18,20,24,.92);
+  /* استبدل هذا السطر بصورتك: url("data:image/jpeg;base64,...") */
+  --bg-image:none;
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;background:#111;font-family:"Segoe UI",Tahoma,"Noto Sans Arabic",system-ui,sans-serif;color:var(--text)}
+.screen{position:relative;height:100%;max-width:520px;margin:0 auto;overflow:hidden;
+  padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);
+  background:var(--bg-image) center/cover no-repeat,
+    linear-gradient(#6f9bc4 0%,#c9d3d6 32%,#d9c9a6 40%,#6b7a52 41%,#4b5640 52%,#7a7568 53%,#5f5b52 100%)}
+.screen::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(transparent 55%,rgba(0,0,0,.35) 80%,rgba(0,0,0,.85))}
+.content{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;
+  padding:0 16px calc(env(safe-area-inset-bottom,0px) + 92px)}
+h1{font-size:22px;font-weight:700;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+.sub{margin-top:6px;font-size:15px;color:var(--muted);text-shadow:0 1px 6px rgba(0,0,0,.6)}
+.row{display:flex;align-items:center;justify-content:center;gap:24px;margin-top:22px}
+.round{border:0;border-radius:50%;display:grid;place-items:center;color:#fff;cursor:pointer;background:var(--btn);width:68px;height:68px}
+.round.main{width:90px;height:90px;background:var(--blue)}
+.round svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.round.main svg{width:34px;height:34px}
+.round.main.live{animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(31,139,255,.55)}50%{box-shadow:0 0 0 18px rgba(31,139,255,0)}}
+@media (prefers-reduced-motion:reduce){.round.main.live{animation:none}}
+.links{display:flex;justify-content:space-between;align-items:center;width:100%;margin-top:14px;padding:0 36px;font-size:15px;color:var(--muted)}
+.links button{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:6px}
+.down{width:44px;height:44px;border-radius:50%;background:rgba(30,32,36,.9);border:0;color:#fff;display:grid;place-items:center;cursor:pointer}
+.down svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.bar{position:absolute;z-index:3;left:50%;transform:translateX(-50%);width:calc(100% - 32px);
+  bottom:calc(env(safe-area-inset-bottom,0px) + 22px);height:58px;border-radius:29px;background:var(--bar);
+  display:flex;align-items:center;gap:14px;padding:0 10px 0 14px;direction:ltr}
+.wave{width:46px;height:46px;border-radius:50%;background:var(--blue);display:grid;place-items:center;border:0;cursor:pointer}
+.wave svg{width:24px;height:24px;stroke:#fff;stroke-width:2.4;stroke-linecap:round;fill:none}
+.bar .mic{background:none;border:0;color:#fff;display:grid;place-items:center;cursor:pointer}
+.bar svg.i{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.bar input{flex:1;min-width:0;background:none;border:0;outline:0;color:#fff;font-size:17px;text-align:right;direction:rtl;font-family:inherit}
+.bar input::placeholder{color:rgba(255,255,255,.5)}
+.bar .plus{background:none;border:0;color:#fff;display:grid;place-items:center;cursor:pointer;padding:0 6px}
+.bar .plus svg{width:26px;height:26px;stroke-width:2.4}
+.home{position:absolute;z-index:4;bottom:8px;left:50%;transform:translateX(-50%);width:34%;height:5px;border-radius:3px;background:#fff;opacity:.9}
+.char{position:absolute;z-index:1;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 190px);width:min(74%,300px);filter:drop-shadow(0 10px 18px rgba(0,0,0,.35))}
+.char svg{display:block;width:100%;height:auto}
+.char .who{display:none}
+.char .who.show{display:block}
+.listening .char{animation:bob 1.2s ease-in-out infinite}
+.listening .mouth{animation:talk .45s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes bob{0%,100%{transform:translateX(-50%) translateY(0)}50%{transform:translateX(-50%) translateY(-6px)}}
+@keyframes talk{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.7)}}
+@media (prefers-reduced-motion:reduce){.listening .char,.listening .mouth{animation:none}}
+.pick{position:absolute;z-index:5;top:calc(env(safe-area-inset-top,0px) + 14px);left:50%;transform:translateX(-50%);display:flex;gap:4px;padding:4px;border-radius:22px;background:rgba(18,20,24,.7)}
+.pick button{border:0;background:none;color:var(--muted);font:inherit;font-size:14px;padding:7px 18px;border-radius:18px;cursor:pointer}
+.pick button[aria-pressed=true]{background:var(--blue);color:#fff}
+:focus-visible{outline:2px solid #fff;outline-offset:3px}
+</style>
+</head>
+<body>
+<main class="screen" id="screen">
+  <div class="pick" role="group" aria-label="اختيار الرفيق">
+    <button id="pKid" aria-pressed="true">طفل</button>
+    <button id="pMan" aria-pressed="false">شاب</button>
+  </div>
+  <div class="char">
+    <svg class="who show" id="kid" viewBox="0 0 200 300" role="img" aria-label="رفيق بهيئة طفل">
+      <path d="M36 300V246Q36 208 78 202H122Q164 208 164 246V300Z" fill="#2f9e8f"/>
+      <rect x="88" y="168" width="24" height="40" rx="10" fill="#e9b78f"/>
+      <path d="M78 202Q100 224 122 202" fill="#e9b78f"/>
+      <path d="M78 202Q100 230 122 202" fill="none" stroke="#23786d" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="47" cy="126" r="10" fill="#efc29b"/><circle cx="153" cy="126" r="10" fill="#efc29b"/>
+      <ellipse cx="100" cy="120" rx="53" ry="56" fill="#f4c9a5"/>
+      <path d="M46 112Q44 58 100 54Q156 58 154 112Q146 88 124 86Q114 98 92 90Q66 88 46 112Z" fill="#7a4a26"/>
+      <path d="M72 66Q64 50 82 52M118 58Q126 44 138 54" stroke="#7a4a26" stroke-width="7" stroke-linecap="round" fill="none"/>
+      <circle cx="79" cy="126" r="7.5" fill="#2a2118"/><circle cx="121" cy="126" r="7.5" fill="#2a2118"/>
+      <circle cx="81.5" cy="123.5" r="2.6" fill="#fff"/><circle cx="123.5" cy="123.5" r="2.6" fill="#fff"/>
+      <path d="M68 108Q79 102 90 108M110 108Q121 102 132 108" stroke="#7a4a26" stroke-width="3.5" stroke-linecap="round" fill="none"/>
+      <circle cx="66" cy="143" r="8" fill="#f29b8b" opacity=".55"/><circle cx="134" cy="143" r="8" fill="#f29b8b" opacity=".55"/>
+      <path class="mouth" d="M88 147Q100 162 112 147Z" fill="#a8483f" stroke="#a8483f" stroke-width="3" stroke-linejoin="round"/>
+    </svg>
+    <svg class="who" id="man" viewBox="0 0 200 300" role="img" aria-label="رفيق بهيئة شاب">
+      <path d="M14 300V250Q14 210 64 202H136Q186 210 186 250V300Z" fill="#3b5b92"/>
+      <path d="M80 202L100 236L120 202Z" fill="#f2f2f2"/>
+      <rect x="86" y="158" width="28" height="48" rx="11" fill="#d9a67c"/>
+      <circle cx="54" cy="118" r="9" fill="#dfae85"/><circle cx="146" cy="118" r="9" fill="#dfae85"/>
+      <path d="M54 104Q54 62 100 62Q146 62 146 104V128Q146 174 100 180Q54 174 54 128Z" fill="#e6b48a"/>
+      <path d="M50 112Q40 50 100 46Q160 50 150 112Q146 86 126 80Q96 70 70 84Q54 92 50 112Z" fill="#2b1d16"/>
+      <path d="M70 76Q96 58 132 70" stroke="#3d2a20" stroke-width="5" stroke-linecap="round" fill="none"/>
+      <ellipse cx="80" cy="121" rx="6" ry="6.5" fill="#231a14"/><ellipse cx="120" cy="121" rx="6" ry="6.5" fill="#231a14"/>
+      <circle cx="82" cy="118.8" r="2.2" fill="#fff"/><circle cx="122" cy="118.8" r="2.2" fill="#fff"/>
+      <path d="M66 106Q80 98 93 105M107 105Q120 98 134 106" stroke="#2b1d16" stroke-width="5" stroke-linecap="round" fill="none"/>
+      <path d="M100 124V143Q96 148 102 148" stroke="#c98f66" stroke-width="3" stroke-linecap="round" fill="none"/>
+      <path d="M70 150Q100 150 130 150Q128 178 100 178Q72 178 70 150Z" fill="#2b1d16" opacity=".18"/>
+      <path class="mouth" d="M86 152Q100 167 114 152Z" fill="#a8483f" stroke="#a8483f" stroke-width="3" stroke-linejoin="round"/>
+    </svg>
+  </div>
+  <section class="content">
+    <h1 id="title">مرحباً يا صديقي!</h1>
+    <p class="sub" id="sub">أنا هنا، ماذا تريد أن نفعل اليوم؟</p>
+
+    <div class="row">
+      <button class="round" id="spk" aria-label="مكبّر الصوت" aria-pressed="true">
+        <svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>
+      </button>
+      <button class="round main" id="mic" aria-label="ابدأ التحدث" aria-pressed="false">
+        <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
+      <button class="round" id="kb" aria-label="لوحة المفاتيح">
+        <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg>
+      </button>
+    </div>
+
+    <div class="links">
+      <button id="chat">المحادثة</button>
+      <button class="down" id="down" aria-label="إخفاء"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
+      <button id="settings">الإعدادات</button>
+    </div>
+  </section>
+
+  <div class="bar">
+    <button class="plus" aria-label="إضافة"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <input id="field" type="text" placeholder="اسأل أي شيء" aria-label="اكتب سؤالك">
+    <button class="mic" aria-label="إدخال صوتي"><svg class="i" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    <button class="wave" aria-label="وضع الصوت"><svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg></button>
+  </div>
+  <div class="home"></div>
+</main>
+
+<script>
+var mic=document.getElementById('mic'),sub=document.getElementById('sub'),
+    spk=document.getElementById('spk'),field=document.getElementById('field');
+mic.addEventListener('click',function(){
+  var on=mic.getAttribute('aria-pressed')!=='true';
+  mic.setAttribute('aria-pressed',on);
+  mic.classList.toggle('live',on);
+  sub.textContent=on?'أنا أستمع إليك...':'أنا هنا، ماذا تريد أن نفعل اليوم؟';
+});
+spk.addEventListener('click',function(){
+  var on=spk.getAttribute('aria-pressed')!=='true';
+  spk.setAttribute('aria-pressed',on);
+  spk.style.opacity=on?1:.5;
+});
+document.getElementById('kb').addEventListener('click',function(){field.focus()});
+var scr=document.getElementById('screen'),kid=document.getElementById('kid'),man=document.getElementById('man'),
+    pKid=document.getElementById('pKid'),pMan=document.getElementById('pMan');
+function pick(k){
+  kid.classList.toggle('show',k);man.classList.toggle('show',!k);
+  pKid.setAttribute('aria-pressed',k);pMan.setAttribute('aria-pressed',!k);
+}
+pKid.addEventListener('click',function(){pick(true)});
+pMan.addEventListener('click',function(){pick(false)});
+mic.addEventListener('click',function(){scr.classList.toggle('listening',mic.getAttribute('aria-pressed')==='true')});
+</script>
+</body>
+</html>
