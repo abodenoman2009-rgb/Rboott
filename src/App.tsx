@@ -261,7 +261,7 @@ export default function App() {
 
         await refreshUserBrainStores();
       } catch (err) {
-        console.error('Failed to load user profile:', err);
+        console.warn('Failed to load user profile:', err instanceof Error ? err.message : err);
       }
     });
     return unsub;
@@ -297,7 +297,7 @@ export default function App() {
         saveLocalSettings(next);
         if (user) {
           updateUserSettingsRemote(user.uid, next).catch((err) =>
-            console.error('Settings sync failed:', err)
+            console.warn('Settings sync skipped:', err instanceof Error ? err.message : err)
           );
           void updateSqlPreferences({ settings: next });
         }
@@ -996,11 +996,14 @@ export default function App() {
         if ((err as Error).name === 'AbortError' && isUserCancelled) {
           return;
         }
-        console.error('[Robo Baby AI] Chat request failed:', err);
+        const errMessage = err instanceof Error ? err.message : String(err ?? '');
         const isTimeoutErr =
           turnAbortReason.includes('timeout') ||
           (err as Error).name === 'AbortError' ||
-          /timeout/i.test((err as Error)?.message || '');
+          /timeout/i.test(errMessage);
+        if (!isMissingApiKeyError((err as { status?: number })?.status ?? 0, errMessage)) {
+          console.warn('[Robo Baby AI] Chat request notice:', errMessage);
+        }
         setAnimation('error');
         setEmotion('error');
         setRobotMode('error');
@@ -1097,7 +1100,7 @@ export default function App() {
           setDrawerTab(null);
           return;
         } catch (err) {
-          console.error('Failed loading conversation:', err);
+          console.warn('Failed loading conversation:', err instanceof Error ? err.message : err);
         }
       }
       const cached = loadLocalCache().messagesByConv[convId] ?? [];
