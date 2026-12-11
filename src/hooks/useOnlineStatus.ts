@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { NetworkTier } from '../shared/types';
+import { fetchJsonWithWarmupRetry } from '../shared/safeCodec';
+import type { ConnectionHealthState, NetworkTier } from '../shared/types';
 
 interface NetworkInformationLike extends EventTarget {
   effectiveType?: string;
@@ -54,6 +55,16 @@ export function useNetworkAdaptive() {
       null
     )
   );
+  const [serverWarming, setServerWarming] = useState(false);
+  const [health, setHealth] = useState<ConnectionHealthState>({
+    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    serverReady: false,
+    aiReady: null,
+    dbReady: null,
+    latencyMs: null,
+    reconnecting: false,
+    lastCheckedAt: null,
+  });
 
   const refreshTier = useCallback((onlineOverride?: boolean) => {
     const online =
@@ -77,14 +88,87 @@ export function useNetworkAdaptive() {
     [refreshTier]
   );
 
+  const probeHealth = useCallback(
+    async (signal?: AbortSignal, maxRetries = 4): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setServerWarming(false);
+        setHealth((prev) => ({
+          ...prev,
+          online: false,
+          serverReady: false,
+          reconnecting: false,
+        }));
+        return false;
+      }
+
+      const started = performance.now();
+      try {
+        const probe = await fetchJsonWithWarmupRetry<{
+          ok?: boolean;
+          hasApiKey?: boolean;
+        }>(
+          '/api/health',
+          {
+            method: 'GET',
+            timeoutMs: 8_000,
+            maxRetries,
+            retryDelayMs: 1100,
+            onWarmupRetry: () => {
+              setServerWarming(true);
+              setHealth((prev) => ({ ...prev, reconnecting: true }));
+            },
+          },
+          signal
+        );
+
+        const rtt = Math.round(performance.now() - started);
+        if (probe.ok && probe.data?.ok) {
+          reportLatencySample(rtt);
+          setServerWarming(false);
+          setHealth({
+            online: true,
+            serverReady: true,
+            aiReady: typeof probe.data.hasApiKey === 'boolean' ? probe.data.hasApiKey : null,
+            dbReady: null,
+            latencyMs: rtt,
+            reconnecting: false,
+            lastCheckedAt: Date.now(),
+          });
+          return true;
+        }
+      } catch {
+        // Handled below
+      }
+
+      setServerWarming(false);
+      setHealth((prev) => ({
+        ...prev,
+        online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        serverReady: false,
+        reconnecting: false,
+        lastCheckedAt: Date.now(),
+      }));
+      return false;
+    },
+    [reportLatencySample]
+  );
+
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
       refreshTier(true);
+      void probeHealth(undefined, 5);
     };
     const onOffline = () => {
       setIsOnline(false);
       setNetworkTier('offline');
+      setServerWarming(false);
+      setHealth((prev) => ({
+        ...prev,
+        online: false,
+        serverReady: false,
+        reconnecting: false,
+      }));
     };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -93,16 +177,35 @@ export function useNetworkAdaptive() {
     const onConnChange = () => refreshTier();
     conn?.addEventListener?.('change', onConnChange);
 
+    const ctrl = new AbortController();
+    void probeHealth(ctrl.signal, 6);
+
+    const heartbeat = window.setInterval(() => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        navigator.onLine
+      ) {
+        void probeHealth(undefined, 1);
+      }
+    }, 45_000);
+
     return () => {
+      ctrl.abort();
+      window.clearInterval(heartbeat);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       conn?.removeEventListener?.('change', onConnChange);
     };
-  }, [refreshTier]);
+  }, [probeHealth, refreshTier]);
 
   return {
     isOnline,
     networkTier,
+    serverWarming,
+    setServerWarming,
+    health,
+    refreshConnectionHealth: () => probeHealth(undefined, 3),
     reportLatencySample,
   };
 }

@@ -14,14 +14,19 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import { DEFAULT_USER_SETTINGS } from '../shared/catalog';
+import { safeParseResponseJson } from '../shared/safeCodec';
 import type {
   AnimationState,
   ChatMessage,
+  CompanionPersona,
   ConversationSummary,
   EmotionState,
+  KnowledgeEntryItem,
+  SearchLogItem,
+  UserMemoryFact,
   UserSettings,
 } from '../shared/types';
-import { db, handleFirestoreError, OperationType, type User } from './firebase';
+import { authFetch, db, handleFirestoreError, OperationType, type User } from './firebase';
 
 const LOCAL_SETTINGS_KEY = 'robo_baby_settings_v1';
 const LOCAL_CONVERSATIONS_KEY = 'robo_baby_offline_cache_v1';
@@ -342,3 +347,199 @@ export async function clearAllConversationsRemote(uid: string): Promise<void> {
     await deleteConversationRemote(uid, c.id);
   }
 }
+
+// --- PostgreSQL Cloud SQL Sync & Knowledge / Personal Memory API Clients ---
+
+export async function fetchSqlPreferences(): Promise<{
+  settings: UserSettings | null;
+  saveMemory: boolean;
+  persona: CompanionPersona;
+} | null> {
+  try {
+    const res = await authFetch('/api/preferences');
+    const parsed = await safeParseResponseJson<{
+      settings?: UserSettings | null;
+      saveMemory?: boolean;
+      persona?: CompanionPersona;
+    }>(res);
+    if (!parsed.ok || !parsed.data) return null;
+    return {
+      settings: parsed.data.settings ? sanitizeSettings(parsed.data.settings) : null,
+      saveMemory: typeof parsed.data.saveMemory === 'boolean' ? parsed.data.saveMemory : true,
+      persona: parsed.data.persona === 'man' ? 'man' : 'kid',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateSqlPreferences(patch: {
+  settings?: UserSettings;
+  saveMemory?: boolean;
+  persona?: CompanionPersona;
+}): Promise<void> {
+  try {
+    await authFetch('/api/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    // Firestore + localStorage retain fallback state
+  }
+}
+
+export async function fetchSqlConversations(): Promise<ConversationSummary[] | null> {
+  try {
+    const res = await authFetch('/api/conversations');
+    const parsed = await safeParseResponseJson<{ conversations?: ConversationSummary[] }>(res);
+    if (!parsed.ok || !parsed.data?.conversations) return null;
+    return parsed.data.conversations;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSqlConversationMessages(
+  conversationId: string
+): Promise<ChatMessage[] | null> {
+  try {
+    const res = await authFetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`);
+    const parsed = await safeParseResponseJson<{ messages?: ChatMessage[] }>(res);
+    if (!parsed.ok || !parsed.data?.messages) return null;
+    return parsed.data.messages;
+  } catch {
+    return null;
+  }
+}
+
+export async function persistSqlConversationExchange(params: {
+  conversationId: string;
+  title: string;
+  topic?: string;
+  activeContext?: string;
+  dialect: string;
+  language: string;
+  messageCount: number;
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+}): Promise<void> {
+  try {
+    await authFetch(`/api/conversations/${encodeURIComponent(params.conversationId)}/exchange`, {
+      method: 'POST',
+      body: JSON.stringify({
+        title: params.title,
+        topic: params.topic,
+        activeContext: params.activeContext,
+        dialect: params.dialect,
+        language: params.language,
+        messageCount: params.messageCount,
+        userMessage: {
+          id: params.userMessage.id,
+          text: params.userMessage.text,
+          animation: params.userMessage.animation,
+          emotion: params.userMessage.emotion,
+        },
+        assistantMessage: {
+          id: params.assistantMessage.id,
+          text: params.assistantMessage.text,
+          animation: params.assistantMessage.animation,
+          emotion: params.assistantMessage.emotion,
+          usedSearch: params.assistantMessage.usedSearch,
+          sources: params.assistantMessage.sources,
+        },
+      }),
+    });
+  } catch {
+    // Firestore + localStorage retain fallback
+  }
+}
+
+export async function deleteSqlConversation(conversationId: string): Promise<void> {
+  try {
+    await authFetch(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Ignore fallback error
+  }
+}
+
+export async function clearSqlConversations(): Promise<void> {
+  try {
+    await authFetch('/api/conversations', { method: 'DELETE' });
+  } catch {
+    // Ignore fallback error
+  }
+}
+
+export async function fetchUserMemoryFacts(): Promise<UserMemoryFact[]> {
+  try {
+    const res = await authFetch('/api/memory/facts');
+    const parsed = await safeParseResponseJson<{ facts?: UserMemoryFact[] }>(res);
+    return parsed.ok && parsed.data?.facts ? parsed.data.facts : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addUserMemoryFact(params: {
+  category: string;
+  factValue: string;
+}): Promise<{ ok: boolean; fact?: UserMemoryFact; error?: string }> {
+  const res = await authFetch('/api/memory/facts', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const parsed = await safeParseResponseJson<{ fact?: UserMemoryFact; error?: string }>(res);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.errorMessage || parsed.data?.error || 'تعذر الحفظ.' };
+  }
+  return { ok: true, fact: parsed.data?.fact };
+}
+
+export async function deleteUserMemoryFact(id: number): Promise<void> {
+  await authFetch(`/api/memory/facts/${id}`, { method: 'DELETE' });
+}
+
+export async function fetchKnowledgeEntries(q?: string): Promise<KnowledgeEntryItem[]> {
+  try {
+    const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    const res = await authFetch(`/api/knowledge${qs}`);
+    const parsed = await safeParseResponseJson<{ entries?: KnowledgeEntryItem[] }>(res);
+    return parsed.ok && parsed.data?.entries ? parsed.data.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addKnowledgeEntry(params: {
+  topic: string;
+  title: string;
+  content: string;
+  keywords?: string;
+}): Promise<{ ok: boolean; entry?: KnowledgeEntryItem; error?: string }> {
+  const res = await authFetch('/api/knowledge', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const parsed = await safeParseResponseJson<{ entry?: KnowledgeEntryItem; error?: string }>(res);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.errorMessage || parsed.data?.error || 'تعذر الحفظ.' };
+  }
+  return { ok: true, entry: parsed.data?.entry };
+}
+
+export async function deleteKnowledgeEntry(id: number): Promise<void> {
+  await authFetch(`/api/knowledge/${id}`, { method: 'DELETE' });
+}
+
+export async function fetchSearchHistory(): Promise<SearchLogItem[]> {
+  try {
+    const res = await authFetch('/api/search-history');
+    const parsed = await safeParseResponseJson<{ logs?: SearchLogItem[] }>(res);
+    return parsed.ok && parsed.data?.logs ? parsed.data.logs : [];
+  } catch {
+    return [];
+  }
+}
+

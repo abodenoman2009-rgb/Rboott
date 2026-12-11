@@ -36,8 +36,36 @@ import type {
   LanguageId,
   NetworkTier,
   SearchSource,
+  UserSettings,
   VoiceId,
 } from './src/shared/types.ts';
+import {
+  extractSafeMemoryCandidate,
+} from './src/shared/privacyFilter.ts';
+import {
+  optionalAuth,
+  requireAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import {
+  buildBrainContextForUser,
+  clearAllConversationsSql,
+  deleteConversationSql,
+  deleteKnowledgeEntrySql,
+  deleteUserMemorySql,
+  getConversationMessagesSql,
+  getOrCreateSqlUser,
+  listConversationsSql,
+  listKnowledgeEntriesSql,
+  listSearchLogsSql,
+  listUserMemoriesSql,
+  normalizeSearchQuery,
+  recordSearchLogSql,
+  saveKnowledgeEntrySql,
+  saveUserMemoryFactSql,
+  updateUserPreferencesSql,
+  upsertConversationExchangeSql,
+} from './src/db/repository.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 function getGeminiApiKey(): string {
@@ -131,6 +159,53 @@ const VALID_EMOTIONS = new Set<EmotionState>([
 
 // --- Security: Per-IP Sliding-Window Rate Limiter ---
 const rateBucket = new Map<string, { count: number; resetAt: number }>();
+
+// --- Bounded TTL LRU Caches for Ultra-Low-Latency TTS & Repeated Search Queries ---
+class BoundedTtlCache<T> {
+  private readonly store = new Map<string, { value: T; expiresAt: number }>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(maxEntries: number, ttlMs: number) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+  }
+
+  get(key: string): T | null {
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T): void {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey) this.store.delete(oldestKey);
+    }
+    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+  }
+}
+
+const ttsAudioCache = new BoundedTtlCache<{
+  audioBase64: string;
+  mimeType: string;
+  voiceName: string;
+}>(60, 30 * 60_000);
+
+const webSearchCache = new BoundedTtlCache<{
+  reply: string;
+  animation: AnimationState;
+  emotion: EmotionState;
+  sources: SearchSource[];
+}>(35, 8 * 60_000);
 
 // --- Fast-Failover Circuit Breaker for High-Demand Upstream Spikes ---
 let hydrogenCoolUntil = 0;
@@ -301,7 +376,12 @@ function buildSystemInstruction(
   hasImage: boolean,
   contextSummary = '',
   networkTier: NetworkTier = 'fast',
-  searchFallbackUnavailable = false
+  searchFallbackUnavailable = false,
+  brainContext?: {
+    memoryBlock?: string;
+    knowledgeBlock?: string;
+    activeContextBlock?: string;
+  }
 ): string {
   const dialectInfo =
     ARABIC_DIALECTS.find((d) => d.id === dialect) ?? ARABIC_DIALECTS[0];
@@ -316,21 +396,26 @@ function buildSystemInstruction(
   const dialectDirective =
     language === 'en' || language === 'fr' || language === 'es' || language === 'de'
       ? ''
-      : `Arabic Dialect Rule: ${dialectInfo.promptHint} If the user speaks a specific Yemeni sub-dialect (Sanaani / Adeni / Taizi), Saudi, Egyptian, Gulf, Levantine, Iraqi, or Moroccan dialect, mirror their exact dialect naturally and respectfully.`;
+      : `Arabic Dialect Rule: ${dialectInfo.promptHint} Understand unstructured, colloquial, or speech-to-text fragmented Arabic effortlessly (Yemeni Sanaani/Adeni/Taizi, Saudi, Egyptian, Gulf, Levantine, Iraqi, Moroccan, or MSA) and reply naturally in the matching tone.`;
 
   const searchDirective = searchFallbackUnavailable
     ? 'Live Web Search could not be reached for this turn. Briefly inform the user that live web search is temporarily unavailable right now, answer cautiously from general knowledge if appropriate, and NEVER invent URLs or claim live lookup.'
     : usedSearch
       ? 'Live Web Search Grounding IS ACTIVE for this request. Summarize real search findings clearly and concisely, compare key facts when helpful, explicitly distinguish confirmed facts from uncertain claims, and NEVER claim to have opened a blocked/private page or invent URLs.'
-      : 'No live web search was invoked for this turn; answer directly from your knowledge and never claim you browsed a live webpage if you did not.';
+      : 'No live web search was invoked for this turn; answer directly from your verified knowledge and saved references, explicitly note uncertainty instead of guessing facts/numbers, and never claim you browsed a live webpage if you did not.';
 
   const imageDirective = hasImage
     ? 'The user attached an image. Analyze the visual details accurately, describe what matters, and answer their question directly based on what is actually visible in the image.'
     : '';
 
-  const memoryDirective = contextSummary
-    ? `Earlier session context summary (for continuity): ${contextSummary}`
-    : '';
+  const memoryDirective = [
+    brainContext?.activeContextBlock,
+    contextSummary ? `Earlier session context summary (for continuity): ${contextSummary}` : '',
+    brainContext?.memoryBlock,
+    brainContext?.knowledgeBlock,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const brevityDirective =
     networkTier === 'slow'
@@ -338,10 +423,12 @@ function buildSystemInstruction(
       : 'Keep responses crisp, natural, spoken-friendly, and insightful — lead immediately with the direct answer so voice playback starts naturally without filler.';
 
   return [
-    'You are the intelligent 3D AI Companion in Robo Baby AI — a warm, sharp, charismatic, and genuinely helpful personal companion living on screen.',
-    'Style & Intelligence Rules:',
-    '- Answer directly and insightfully with varied, natural phrasing (NEVER repeat generic canned greetings on every turn).',
-    '- Remember full conversation context, explain science/tech/coding clearly, help with writing/translation/brainstorming, and keep spoken-friendly clarity.',
+    'You are the intelligent 3D AI Companion in Robo Baby AI — a warm, witty, sharp, and genuinely helpful personal companion living on screen.',
+    'Style, Comprehension & Accuracy Rules:',
+    '- Answer directly and insightfully with varied, natural phrasing (NEVER repeat generic canned greetings or robotic openings).',
+    '- Connect short follow-ups ("نعم", "لا", "لماذا", "وضح", "كمل", "كم؟") directly to the active topic and prior turn.',
+    '- If a request is genuinely ambiguous or missing critical detail, ask one short friendly clarifying question instead of guessing.',
+    '- Never fabricate facts, URLs, prices, or past events; distinguish verified facts from estimates.',
     brevityDirective,
     langDirective,
     dialectDirective,
@@ -506,7 +593,7 @@ async function startServer() {
     } else {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -520,11 +607,326 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.json({ ok: true, hasApiKey: Boolean(getGeminiApiKey()) });
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(getGeminiApiKey()),
+      timestamp: Date.now(),
+    });
+  });
+
+  // --- Protected PostgreSQL Memory, Knowledge, Preferences & Search History Routes ---
+  app.get('/api/preferences', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const userRow = await getOrCreateSqlUser(uid, email, req.user!.name);
+      res.json({
+        settings: userRow.settingsJson,
+        saveMemory: userRow.saveMemory,
+        persona: userRow.persona === 'man' ? 'man' : 'kid',
+      });
+    } catch (error: unknown) {
+      safeLogError('Preferences GET error:', error);
+      res.status(500).json({ error: 'تعذر تحميل التفضيلات.' });
+    }
+  });
+
+  app.put('/api/preferences', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const { settings, saveMemory, persona } = req.body as {
+        settings?: UserSettings;
+        saveMemory?: boolean;
+        persona?: string;
+      };
+      const updated = await updateUserPreferencesSql({
+        uid,
+        email,
+        displayName: req.user!.name,
+        settings,
+        saveMemory,
+        persona,
+      });
+      res.json({
+        settings: updated.settingsJson,
+        saveMemory: updated.saveMemory,
+        persona: updated.persona,
+      });
+    } catch (error: unknown) {
+      safeLogError('Preferences PUT error:', error);
+      res.status(500).json({ error: 'تعذر حفظ التفضيلات.' });
+    }
+  });
+
+  app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const items = await listConversationsSql(req.user!.uid);
+      res.json({ conversations: items });
+    } catch (error: unknown) {
+      safeLogError('Conversations GET error:', error);
+      res.status(500).json({ error: 'تعذر جلب المحادثات.' });
+    }
+  });
+
+  app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const items = await getConversationMessagesSql(req.user!.uid, String(req.params.id || ''));
+      res.json({ messages: items });
+    } catch (error: unknown) {
+      safeLogError('Messages GET error:', error);
+      res.status(500).json({ error: 'تعذر جلب رسائل المحادثة.' });
+    }
+  });
+
+  app.post('/api/conversations/:id/exchange', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const conversationId = String(req.params.id || '').slice(0, 120);
+      const {
+        title = 'محادثة',
+        topic,
+        activeContext,
+        dialect = 'auto',
+        language = 'auto',
+        messageCount = 2,
+        userMessage,
+        assistantMessage,
+      } = req.body as {
+        title?: string;
+        topic?: string;
+        activeContext?: string;
+        dialect?: string;
+        language?: string;
+        messageCount?: number;
+        userMessage?: { id: string; text: string; animation: string; emotion: string };
+        assistantMessage?: {
+          id: string;
+          text: string;
+          animation: string;
+          emotion: string;
+          usedSearch?: boolean;
+          sources?: SearchSource[];
+        };
+      };
+      if (!conversationId || !userMessage?.id || !assistantMessage?.id) {
+        res.status(400).json({ error: 'Invalid exchange payload.' });
+        return;
+      }
+      await upsertConversationExchangeSql({
+        uid,
+        email,
+        displayName: req.user!.name,
+        conversationId,
+        title,
+        topic,
+        activeContext,
+        dialect,
+        language,
+        messageCount,
+        userMessage,
+        assistantMessage,
+      });
+
+      const memCandidate = extractSafeMemoryCandidate(userMessage.text);
+      if (memCandidate) {
+        await saveUserMemoryFactSql({
+          uid,
+          email,
+          displayName: req.user!.name,
+          ...memCandidate,
+        });
+      }
+      if (assistantMessage.usedSearch && (assistantMessage.sources?.length ?? 0) > 0) {
+        await recordSearchLogSql({
+          uid,
+          email,
+          displayName: req.user!.name,
+          queryText: userMessage.text,
+          summary: assistantMessage.text,
+          sources: assistantMessage.sources ?? [],
+        });
+        if (assistantMessage.text.trim().length >= 30) {
+          await saveKnowledgeEntrySql({
+            uid,
+            email,
+            displayName: req.user!.name,
+            topic: 'مراجع البحث المباشر',
+            title: userMessage.text.slice(0, 120),
+            content: assistantMessage.text.slice(0, 900),
+            keywords: normalizeSearchQuery(userMessage.text),
+            sourceUrl: assistantMessage.sources?.[0]?.url || '',
+            confidence: 88,
+          });
+        }
+      }
+
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      safeLogError('Conversation exchange POST error:', error);
+      res.status(500).json({ error: 'تعذر حفظ المحادثة.' });
+    }
+  });
+
+  app.delete('/api/conversations/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await deleteConversationSql(req.user!.uid, String(req.params.id || ''));
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      safeLogError('Conversation DELETE error:', error);
+      res.status(500).json({ error: 'تعذر حذف المحادثة.' });
+    }
+  });
+
+  app.delete('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await clearAllConversationsSql(req.user!.uid);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      safeLogError('Conversations clear error:', error);
+      res.status(500).json({ error: 'تعذر مسح المحادثات.' });
+    }
+  });
+
+  app.get('/api/memory/facts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const facts = await listUserMemoriesSql(req.user!.uid);
+      res.json({ facts });
+    } catch (error: unknown) {
+      safeLogError('Memory facts GET error:', error);
+      res.status(500).json({ error: 'تعذر جلب المعلومات المحفوظة.' });
+    }
+  });
+
+  app.post('/api/memory/facts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const { category = 'custom', factKey, factValue } = req.body as {
+        category?: string;
+        factKey?: string;
+        factValue?: string;
+      };
+      if (!factValue || !factValue.trim()) {
+        res.status(400).json({ error: 'يرجى كتابة المعلومة أولاً.' });
+        return;
+      }
+      const saved = await saveUserMemoryFactSql({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+        category,
+        factKey: factKey?.trim() || `custom_${Date.now()}`,
+        factValue: factValue.trim(),
+        isPermitted: true,
+      });
+      if (!saved) {
+        res.status(400).json({
+          error: 'لأمانك، يُمنع حفظ كلمات المرور أو البيانات البنكية أو المفاتيح السرية في الذاكرة.',
+        });
+        return;
+      }
+      res.json({ fact: saved });
+    } catch (error: unknown) {
+      safeLogError('Memory facts POST error:', error);
+      res.status(500).json({ error: 'تعذر حفظ المعلومة.' });
+    }
+  });
+
+  app.delete('/api/memory/facts/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'معرّف غير صالح.' });
+        return;
+      }
+      await deleteUserMemorySql(req.user!.uid, id);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      safeLogError('Memory facts DELETE error:', error);
+      res.status(500).json({ error: 'تعذر حذف المعلومة.' });
+    }
+  });
+
+  app.get('/api/knowledge', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const entries = await listKnowledgeEntriesSql(req.user!.uid, q);
+      res.json({ entries });
+    } catch (error: unknown) {
+      safeLogError('Knowledge GET error:', error);
+      res.status(500).json({ error: 'تعذر جلب قاعدة المعرفة.' });
+    }
+  });
+
+  app.post('/api/knowledge', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const {
+        topic = 'معرفة عامة',
+        title,
+        content,
+        keywords = '',
+        sourceUrl = '',
+      } = req.body as {
+        topic?: string;
+        title?: string;
+        content?: string;
+        keywords?: string;
+        sourceUrl?: string;
+      };
+      if (!title?.trim() || !content?.trim()) {
+        res.status(400).json({ error: 'العنوان والمحتوى مطلوبان لإضافة مرجع معرفي.' });
+        return;
+      }
+      const saved = await saveKnowledgeEntrySql({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+        topic,
+        title,
+        content,
+        keywords,
+        sourceUrl,
+      });
+      if (!saved) {
+        res.status(400).json({
+          error: 'لأمانك، يُمنع حفظ بيانات حساسة أو كلمات سر داخل قاعدة المعرفة.',
+        });
+        return;
+      }
+      res.json({ entry: saved });
+    } catch (error: unknown) {
+      safeLogError('Knowledge POST error:', error);
+      res.status(500).json({ error: 'تعذر حفظ المعلومة في قاعدة المعرفة.' });
+    }
+  });
+
+  app.delete('/api/knowledge/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'معرّف غير صالح.' });
+        return;
+      }
+      await deleteKnowledgeEntrySql(req.user!.uid, id);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      safeLogError('Knowledge DELETE error:', error);
+      res.status(500).json({ error: 'تعذر حذف المعلومة.' });
+    }
+  });
+
+  app.get('/api/search-history', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const logs = await listSearchLogsSql(req.user!.uid);
+      res.json({ logs });
+    } catch (error: unknown) {
+      safeLogError('Search history GET error:', error);
+      res.status(500).json({ error: 'تعذر جلب سجل البحث.' });
+    }
   });
 
   // 1A. Ultra-Fast Streaming AI Chat (SSE) + Multimodal Image + Google Search + URL Context
-  app.post('/api/chat/stream', async (req, res) => {
+  app.post('/api/chat/stream', optionalAuth, async (req: AuthRequest, res) => {
     let clientClosed = false;
     const clientAbort = new AbortController();
 
@@ -550,6 +952,7 @@ async function startServer() {
         message = '',
         history = [],
         contextSummary = '',
+        conversationId = '',
         language = 'auto',
         dialect = 'auto',
         autoDetectLang = true,
@@ -560,6 +963,7 @@ async function startServer() {
         message?: string;
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         contextSummary?: string;
+        conversationId?: string;
         language?: LanguageId;
         dialect?: ArabicDialectId;
         autoDetectLang?: boolean;
@@ -585,6 +989,43 @@ async function startServer() {
 
       const hasUrls = /https?:\/\/[^\s]+/i.test(trimmedMessage);
       const useSearch = Boolean(forceSearch) || hasUrls || shouldTriggerWebSearch(trimmedMessage);
+
+      // Enrich prompt with PostgreSQL personal memory, learned knowledge, and active context when signed in
+      const brainContext = req.user?.uid
+        ? await buildBrainContextForUser({
+            uid: req.user.uid,
+            queryText: trimmedMessage,
+            conversationId: conversationId || undefined,
+          })
+        : undefined;
+
+      // Fast server cache hit for repeated non-image web search queries
+      const searchCacheKey =
+        useSearch && !hasValidImage && !hasUrls && trimmedMessage
+          ? `${normalizeSearchQuery(trimmedMessage)}:${dialect}:${language}`
+          : '';
+      if (searchCacheKey) {
+        const cachedSearch = webSearchCache.get(searchCacheKey);
+        if (cachedSearch) {
+          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
+          res.setHeader('Connection', 'keep-alive');
+          res.setHeader('X-Accel-Buffering', 'no');
+          res.flushHeaders?.();
+          writeSseEvent(res, 'chunk', { delta: cachedSearch.reply });
+          writeSseEvent(res, 'done', {
+            animation: cachedSearch.animation,
+            emotion: cachedSearch.emotion,
+            sources: cachedSearch.sources,
+            usedSearch: true,
+            modelUsed: 'cache',
+            emittedAny: true,
+          });
+          res.end();
+          return;
+        }
+      }
+
       const systemInstruction = buildSystemInstruction(
         language,
         dialect,
@@ -592,7 +1033,9 @@ async function startServer() {
         useSearch,
         hasValidImage,
         typeof contextSummary === 'string' ? contextSummary.slice(0, 600) : '',
-        networkTier
+        networkTier,
+        false,
+        brainContext
       );
 
       const userParts: Array<
@@ -684,6 +1127,7 @@ async function startServer() {
           const collectedSources: SearchSource[] = [];
           const seenUrls = new Set<string>();
           let emittedAny = false;
+          let fullVisibleText = '';
 
           for await (const chunk of stream) {
             if (!receivedFirst) {
@@ -699,6 +1143,7 @@ async function startServer() {
               const visible = stripper.push(delta);
               if (visible) {
                 emittedAny = true;
+                fullVisibleText += visible;
                 writeSseEvent(res, 'chunk', { delta: visible });
               }
             }
@@ -717,7 +1162,17 @@ async function startServer() {
             const finished = stripper.finish();
             if (finished.remainder) {
               emittedAny = true;
+              fullVisibleText += finished.remainder;
               writeSseEvent(res, 'chunk', { delta: finished.remainder });
+            }
+            const cleanFull = fullVisibleText.trim();
+            if (searchCacheKey && cleanFull && collectedSources.length > 0) {
+              webSearchCache.set(searchCacheKey, {
+                reply: cleanFull,
+                animation: finished.meta.animation,
+                emotion: finished.meta.emotion,
+                sources: collectedSources.slice(0, 8),
+              });
             }
             writeSseEvent(res, 'done', {
               animation: finished.meta.animation,
@@ -780,7 +1235,7 @@ async function startServer() {
   });
 
   // 1B. Standard Non-Streaming Chat Endpoint (Preserved for compatibility + URL/Function Calling)
-  app.post('/api/chat', async (req, res) => {
+  app.post('/api/chat', optionalAuth, async (req: AuthRequest, res) => {
     try {
       const clients = getAiClients();
       if (!clients) {
@@ -796,6 +1251,7 @@ async function startServer() {
         message = '',
         history = [],
         contextSummary = '',
+        conversationId = '',
         language = 'auto',
         dialect = 'auto',
         autoDetectLang = true,
@@ -806,6 +1262,7 @@ async function startServer() {
         message?: string;
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         contextSummary?: string;
+        conversationId?: string;
         language?: LanguageId;
         dialect?: ArabicDialectId;
         autoDetectLang?: boolean;
@@ -831,6 +1288,33 @@ async function startServer() {
 
       const hasUrls = /https?:\/\/[^\s]+/i.test(trimmedMessage);
       const useSearch = Boolean(forceSearch) || hasUrls || shouldTriggerWebSearch(trimmedMessage);
+
+      const searchCacheKey =
+        useSearch && !hasValidImage && !hasUrls && trimmedMessage
+          ? `${normalizeSearchQuery(trimmedMessage)}:${dialect}:${language}`
+          : '';
+      if (searchCacheKey) {
+        const cachedSearch = webSearchCache.get(searchCacheKey);
+        if (cachedSearch) {
+          res.json({
+            reply: cachedSearch.reply,
+            animation: cachedSearch.animation,
+            emotion: cachedSearch.emotion,
+            sources: cachedSearch.sources,
+            usedSearch: true,
+          });
+          return;
+        }
+      }
+
+      const brainContext = req.user?.uid
+        ? await buildBrainContextForUser({
+            uid: req.user.uid,
+            queryText: trimmedMessage,
+            conversationId: conversationId || undefined,
+          })
+        : undefined;
+
       const systemInstruction = buildSystemInstruction(
         language,
         dialect,
@@ -838,7 +1322,9 @@ async function startServer() {
         useSearch,
         hasValidImage,
         typeof contextSummary === 'string' ? contextSummary.slice(0, 600) : '',
-        networkTier
+        networkTier,
+        false,
+        brainContext
       );
 
       const userParts: Array<
@@ -957,6 +1443,15 @@ async function startServer() {
       const sources = extractGroundingSources(
         response.candidates?.[0]?.groundingMetadata?.groundingChunks
       );
+
+      if (searchCacheKey && parsed.reply && sources.length > 0) {
+        webSearchCache.set(searchCacheKey, {
+          reply: parsed.reply,
+          animation: parsed.animation,
+          emotion: parsed.emotion,
+          sources,
+        });
+      }
 
       res.json({
         reply: parsed.reply,
@@ -1149,6 +1644,14 @@ async function startServer() {
       const rawStripped = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim();
       const spokenText = sanitizeTextForSpeech(text) || rawStripped;
       const cleanText = spokenText.slice(0, 1200);
+
+      const ttsCacheKey = `${preset.id}:${emotion}:${cleanText}`;
+      const cachedTts = ttsAudioCache.get(ttsCacheKey);
+      if (cachedTts) {
+        res.json(cachedTts);
+        return;
+      }
+
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
           ? ' Joyful, warm, smiling tone.'
@@ -1228,11 +1731,16 @@ async function startServer() {
           );
       const finalBase64 = isWavBytes(rawBytes) ? base64Audio : uint8ToBase64(wavBytes);
 
-      res.json({
+      const payload = {
         audioBase64: finalBase64,
         mimeType: 'audio/wav',
         voiceName: preset.geminiVoiceName,
-      });
+      };
+      if (cleanText.length <= 450) {
+        ttsAudioCache.set(ttsCacheKey, payload);
+      }
+
+      res.json(payload);
     } catch (error) {
       safeLogError('TTS API error:', error);
       const formatted = formatGeminiError(error);
@@ -1401,7 +1909,7 @@ async function startServer() {
           responseModalities: [Modality.AUDIO],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           speechConfig: {
             voiceConfig: {
               prebuiltVoiceConfig: { voiceName: preset.geminiVoiceName },

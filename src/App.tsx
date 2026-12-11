@@ -48,23 +48,46 @@ import type {
   CompanionPersona,
   ConversationSummary,
   EmotionState,
+  KnowledgeEntryItem,
   RobotStateMode,
+  SearchLogItem,
   SearchSource,
+  UserMemoryFact,
   UserSettings,
   VoiceId,
 } from './shared/types';
-import { auth, logOut, signInWithGoogle, type User } from './lib/firebase';
 import {
+  auth,
+  getAuthHeaders,
+  logOut,
+  signInWithGoogle,
+  type User,
+} from './lib/firebase';
+import {
+  addKnowledgeEntry,
+  addUserMemoryFact,
   clearAllConversationsRemote,
+  clearSqlConversations,
   deleteConversationRemote,
+  deleteKnowledgeEntry,
+  deleteSqlConversation,
+  deleteUserMemoryFact,
   ensureUserProfile,
   fetchConversationMessages,
   fetchConversations,
+  fetchKnowledgeEntries,
+  fetchSearchHistory,
+  fetchSqlConversationMessages,
+  fetchSqlConversations,
+  fetchSqlPreferences,
+  fetchUserMemoryFacts,
   loadLocalCache,
   loadLocalSettings,
   persistConversationExchange,
+  persistSqlConversationExchange,
   saveLocalCache,
   saveLocalSettings,
+  updateSqlPreferences,
   updateUserSettingsRemote,
 } from './lib/memoryStore';
 import { RobotStage } from './three/RobotStage';
@@ -105,10 +128,18 @@ interface PendingImage {
 }
 
 export default function App() {
-  const { isOnline, networkTier, reportLatencySample } = useNetworkAdaptive();
+  const {
+    isOnline,
+    networkTier,
+    serverWarming,
+    setServerWarming,
+    health,
+    refreshConnectionHealth,
+    reportLatencySample,
+  } = useNetworkAdaptive();
   const [volume, setVolume] = useState<number>(1);
   const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [, setAuthReady] = useState(false);
   const [saveMemory, setSaveMemory] = useState(true);
 
   const [settings, setSettings] = useState<UserSettings>(() => loadLocalSettings());
@@ -130,11 +161,13 @@ export default function App() {
     () => loadLocalCache().conversations
   );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [memoryFacts, setMemoryFacts] = useState<UserMemoryFact[]>([]);
+  const [knowledgeEntries, setKnowledgeEntries] = useState<KnowledgeEntryItem[]>([]);
+  const [searchLogs, setSearchLogs] = useState<SearchLogItem[]>([]);
   const [inputText, setInputText] = useState('');
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [serverWarming, setServerWarming] = useState(false);
 
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [showTranscript, setShowTranscript] = useState(false);
@@ -164,27 +197,75 @@ export default function App() {
   const animationRef = useRef(animation);
   animationRef.current = animation;
 
-  // Firebase Auth subscription & remote profile/history sync
+  const refreshUserBrainStores = useCallback(async () => {
+    if (!auth.currentUser) return;
+    const [facts, knowledge, logs] = await Promise.all([
+      fetchUserMemoryFacts(),
+      fetchKnowledgeEntries(),
+      fetchSearchHistory(),
+    ]);
+    setMemoryFacts(facts);
+    setKnowledgeEntries(knowledge);
+    setSearchLogs(logs);
+  }, []);
+
+  // Firebase Auth subscription & remote PostgreSQL + Firestore profile/history sync
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
-      if (!nextUser) return;
+      if (!nextUser) {
+        setMemoryFacts([]);
+        setKnowledgeEntries([]);
+        setSearchLogs([]);
+        return;
+      }
 
       try {
-        const profile = await ensureUserProfile(nextUser);
-        setSettings(profile.settings);
-        saveLocalSettings(profile.settings);
-        setSaveMemory(profile.saveMemory);
+        const [profileRes, sqlPrefsRes, fsConvsRes, sqlConvsRes] = await Promise.allSettled([
+          ensureUserProfile(nextUser),
+          fetchSqlPreferences(),
+          fetchConversations(nextUser.uid),
+          fetchSqlConversations(),
+        ]);
 
-        const convs = await fetchConversations(nextUser.uid);
-        setConversations(convs);
+        const fsProfile = profileRes.status === 'fulfilled' ? profileRes.value : null;
+        const sqlPrefs = sqlPrefsRes.status === 'fulfilled' ? sqlPrefsRes.value : null;
+
+        const resolvedSettings = sqlPrefs?.settings ?? fsProfile?.settings;
+        if (resolvedSettings) {
+          setSettings(resolvedSettings);
+          saveLocalSettings(resolvedSettings);
+        }
+        if (typeof sqlPrefs?.saveMemory === 'boolean') {
+          setSaveMemory(sqlPrefs.saveMemory);
+        } else if (fsProfile) {
+          setSaveMemory(fsProfile.saveMemory);
+        }
+        if (sqlPrefs?.persona) {
+          setPersona(sqlPrefs.persona);
+        }
+
+        const mergedMap = new Map<string, ConversationSummary>();
+        const fsConvs = fsConvsRes.status === 'fulfilled' ? fsConvsRes.value : [];
+        const sqlConvs = sqlConvsRes.status === 'fulfilled' && sqlConvsRes.value ? sqlConvsRes.value : [];
+        for (const c of [...fsConvs, ...sqlConvs]) {
+          const prev = mergedMap.get(c.id);
+          if (!prev || c.updatedAt >= prev.updatedAt) {
+            mergedMap.set(c.id, c);
+          }
+        }
+        setConversations(
+          Array.from(mergedMap.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+
+        await refreshUserBrainStores();
       } catch (err) {
         console.error('Failed to load user profile:', err);
       }
     });
     return unsub;
-  }, []);
+  }, [refreshUserBrainStores]);
 
   // Scroll conversation side panel when messages update
   useEffect(() => {
@@ -198,50 +279,16 @@ export default function App() {
     saveLocalSettings(settings);
   }, [settings]);
 
-  // Proactive backend warmup/readiness check (wakes proxy before first message, retries HTML warmup)
+  // React to unified Connection Manager readiness updates
   useEffect(() => {
-    if (!isOnline) {
-      setServerWarming(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    let cancelled = false;
-    (async () => {
-      try {
-        const probe = await fetchJsonWithWarmupRetry<{ ok?: boolean; hasApiKey?: boolean }>(
-          '/api/health',
-          {
-            method: 'GET',
-            timeoutMs: 8_000,
-            maxRetries: 6,
-            retryDelayMs: 1200,
-            onWarmupRetry: () => {
-              if (!cancelled) setServerWarming(true);
-            },
-          },
-          ctrl.signal
-        );
-        if (!cancelled) {
-          setServerWarming(false);
-          if (probe.ok) {
-            setErrorBanner((prev) => (prev && prev.includes('قيد التشغيل') ? null : prev));
-            setRobotMode((prev) => (prev === 'error' ? 'idle' : prev));
-            if (probe.data && probe.data.hasApiKey === false) {
-              console.warn('[Robo Baby AI] Server is online, but GEMINI_API_KEY is not configured in Settings > Secrets.');
-            }
-          }
-        }
-      } catch {
-        if (!cancelled) {
-          setServerWarming(false);
-        }
+    if (health.serverReady) {
+      setErrorBanner((prev) => (prev && prev.includes('قيد التشغيل') ? null : prev));
+      setRobotMode((prev) => (prev === 'error' ? 'idle' : prev));
+      if (health.aiReady === false) {
+        console.warn('[Robo Baby AI] Server is online, but GEMINI_API_KEY is not configured in Settings > Secrets.');
       }
-    })();
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-    };
-  }, [isOnline]);
+    }
+  }, [health.aiReady, health.serverReady]);
 
   const handleUpdateSettings = useCallback(
     (patch: Partial<UserSettings>) => {
@@ -252,6 +299,7 @@ export default function App() {
           updateUserSettingsRemote(user.uid, next).catch((err) =>
             console.error('Settings sync failed:', err)
           );
+          void updateSqlPreferences({ settings: next });
         }
         return next;
       });
@@ -267,6 +315,9 @@ export default function App() {
       } catch {
         // Ignore storage quota errors
       }
+      if (user) {
+        void updateSqlPreferences({ persona: nextPersona });
+      }
       const nextVoiceId: VoiceId = nextPersona === 'kid' ? 'child_boy' : 'young_man';
       const preset = getVoicePreset(nextVoiceId);
       handleUpdateSettings({
@@ -277,7 +328,7 @@ export default function App() {
       setAnimation(nextPersona === 'kid' ? 'waving' : 'standing');
       setEmotion('happy');
     },
-    [handleUpdateSettings]
+    [handleUpdateSettings, user]
   );
 
   const handleExportReady = useCallback((fn: () => Promise<void>) => {
@@ -314,8 +365,9 @@ export default function App() {
       }
 
       if (user && saveMemory) {
-        try {
-          await persistConversationExchange({
+        const activeCtx = `الموضوع: ${title} | آخر سؤال: ${userMsg.text.slice(0, 120)} | آخر رد: ${botMsg.text.slice(0, 160)}`;
+        await Promise.allSettled([
+          persistConversationExchange({
             uid: user.uid,
             conversationId: convId,
             isNewConversation: isNew,
@@ -325,13 +377,23 @@ export default function App() {
             previousCount: priorMessages.length,
             userMessage: userMsg,
             assistantMessage: botMsg,
-          });
-        } catch (err) {
-          console.error('Failed to persist conversation to Firestore:', err);
-        }
+          }),
+          persistSqlConversationExchange({
+            conversationId: convId,
+            title,
+            topic: title,
+            activeContext: activeCtx,
+            dialect: settingsRef.current.dialect,
+            language: settingsRef.current.language,
+            messageCount: priorMessages.length + 2,
+            userMessage: userMsg,
+            assistantMessage: botMsg,
+          }),
+        ]);
+        void refreshUserBrainStores();
       }
     },
-    [saveMemory, user]
+    [refreshUserBrainStores, saveMemory, user]
   );
 
   const handleLiveUserTranscript = useCallback((text: string, isFinal?: boolean) => {
@@ -630,8 +692,14 @@ export default function App() {
 
         const activeDialect = switchedDialect ?? settingsRef.current.dialect;
         const contextPayload = buildAdaptiveContextPayload(priorMessages, networkTier);
+        const authHeaders = await getAuthHeaders();
+        const requestHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        };
         const requestBody = JSON.stringify({
           message: displayPrompt,
+          conversationId: activeConvIdRef.current,
           history: contextPayload.history,
           contextSummary: contextPayload.contextSummary,
           language: settingsRef.current.language,
@@ -698,7 +766,7 @@ export default function App() {
         try {
           const streamRes = await fetch('/api/chat/stream', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: requestHeaders,
             signal: turnAbort.signal,
             body: requestBody,
           });
@@ -832,7 +900,7 @@ export default function App() {
                 '/api/chat',
                 {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: requestHeaders,
                   body: requestBody,
                   timeoutMs: 22_000,
                   maxRetries: isHtmlErr ? 5 : 2,
@@ -968,6 +1036,7 @@ export default function App() {
     const failed = lastFailedTurnRef.current;
     if (!failed) return;
     setErrorBanner(null);
+    void refreshConnectionHealth();
     void processUserMessage(
       failed.text,
       failed.forceSearch,
@@ -975,7 +1044,7 @@ export default function App() {
       failed.image,
       true
     );
-  }, [processUserMessage]);
+  }, [processUserMessage, refreshConnectionHealth]);
 
   const handlePreviewVoice = useCallback(
     async (voiceId: VoiceId) => {
@@ -1015,6 +1084,13 @@ export default function App() {
       setActiveConvId(convId);
       if (user && isOnline) {
         try {
+          const sqlMsgs = await fetchSqlConversationMessages(convId);
+          if (sqlMsgs && sqlMsgs.length > 0) {
+            setMessages(sqlMsgs);
+            setShowTranscript(true);
+            setDrawerTab(null);
+            return;
+          }
           const loaded = await fetchConversationMessages(user.uid, convId);
           setMessages(loaded);
           setShowTranscript(true);
@@ -1057,7 +1133,10 @@ export default function App() {
         setMessages([]);
       }
       if (user) {
-        await deleteConversationRemote(user.uid, convId);
+        await Promise.allSettled([
+          deleteConversationRemote(user.uid, convId),
+          deleteSqlConversation(convId),
+        ]);
       }
     },
     [activeConvId, user]
@@ -1069,7 +1148,10 @@ export default function App() {
     setActiveConvId(makeId('conv'));
     saveLocalCache([], {});
     if (user) {
-      await clearAllConversationsRemote(user.uid);
+      await Promise.allSettled([
+        clearAllConversationsRemote(user.uid),
+        clearSqlConversations(),
+      ]);
     }
   }, [user]);
 
@@ -1077,11 +1159,53 @@ export default function App() {
     async (next: boolean) => {
       setSaveMemory(next);
       if (user) {
-        await updateUserSettingsRemote(user.uid, settings, next);
+        await Promise.allSettled([
+          updateUserSettingsRemote(user.uid, settings, next),
+          updateSqlPreferences({ saveMemory: next }),
+        ]);
       }
     },
     [settings, user]
   );
+
+  const handleAddMemoryFact = useCallback(
+    async (category: string, factValue: string): Promise<string | null> => {
+      const res = await addUserMemoryFact({ category, factValue });
+      if (!res.ok) return res.error || 'تعذر الحفظ.';
+      if (res.fact) {
+        setMemoryFacts((prev) => [res.fact!, ...prev.filter((f) => f.id !== res.fact!.id)]);
+      }
+      return null;
+    },
+    []
+  );
+
+  const handleDeleteMemoryFact = useCallback(async (id: number) => {
+    setMemoryFacts((prev) => prev.filter((f) => f.id !== id));
+    await deleteUserMemoryFact(id);
+  }, []);
+
+  const handleSearchKnowledge = useCallback(async (q: string) => {
+    const rows = await fetchKnowledgeEntries(q);
+    setKnowledgeEntries(rows);
+  }, []);
+
+  const handleAddKnowledgeEntry = useCallback(
+    async (topic: string, title: string, content: string): Promise<string | null> => {
+      const res = await addKnowledgeEntry({ topic, title, content });
+      if (!res.ok) return res.error || 'تعذر الحفظ.';
+      if (res.entry) {
+        setKnowledgeEntries((prev) => [res.entry!, ...prev]);
+      }
+      return null;
+    },
+    []
+  );
+
+  const handleDeleteKnowledgeEntry = useCallback(async (id: number) => {
+    setKnowledgeEntries((prev) => prev.filter((k) => k.id !== id));
+    await deleteKnowledgeEntry(id);
+  }, []);
 
   const lastAssistantMessage = [...messages]
     .reverse()
@@ -1794,6 +1918,14 @@ export default function App() {
         onDeleteConversation={handleDeleteConversation}
         onClearAllMemory={handleClearAllMemory}
         messages={messages}
+        memoryFacts={memoryFacts}
+        onAddMemoryFact={handleAddMemoryFact}
+        onDeleteMemoryFact={handleDeleteMemoryFact}
+        knowledgeEntries={knowledgeEntries}
+        onSearchKnowledge={handleSearchKnowledge}
+        onAddKnowledgeEntry={handleAddKnowledgeEntry}
+        onDeleteKnowledgeEntry={handleDeleteKnowledgeEntry}
+        searchLogs={searchLogs}
       />
     </div>
   );

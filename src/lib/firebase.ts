@@ -23,6 +23,33 @@ export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
 export const logOut = () => signOut(auth);
 export type { User };
 
+export async function getAuthHeaders(): Promise<Record<string, string>> {
+  try {
+    await auth.authStateReady();
+    const current = auth.currentUser;
+    if (!current) return {};
+    const token = await current.getIdToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  await auth.authStateReady();
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('User must be signed in.');
+  }
+  const token = await current.getIdToken();
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return fetch(input, { ...init, headers });
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

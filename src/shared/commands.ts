@@ -226,7 +226,11 @@ export function parseDialectSwitchCommand(input: string): ArabicDialectId | null
 
 export function shouldTriggerWebSearch(input: string): boolean {
   const trimmed = input.trim();
-  return /(?:ابحث|بحث|أخبار|اخبار|سعر|أسعار|اسعار|اليوم|الآن|حاليا|حالياً|أحدث|احدث|جديد|طقس|درجة الحرارة|مباراة|عملة|دولار|ذهب|بيتكوين|منتج|مقارنة|search|latest|news|price|today|weather|current|2025|2026)/i.test(
+  if (!trimmed || trimmed.length < 4) return false;
+  if (/^(?:كيف حالك|اخبارك|أخبارك|شلونك|وش أخبارك|عامل إيه|تمام|نعم|لا|لماذا|ليش|ليه|وضح|كمل|أهلاً|مرحبا|السلام عليكم)[؟?!.\s]*$/i.test(trimmed)) {
+    return false;
+  }
+  return /(?:ابحث|بحث|أخبار|اخبار|سعر|أسعار|اسعار|الآن|حالياً|أحدث|احدث|طقس|درجة الحرارة|مباراة|نتيجة|عملة|دولار|ذهب|بيتكوين|منتج|مقارنة|سهم|بورصة|تحديث|جديد|اليوم\s+(?:في|عن|سعر|طقس|أخبار|اخبار)|(?:أخبار|سعر|طقس|حالة)\s+.*اليوم|search|latest|news|price|weather|current|exchange rate|score|2025|2026)/i.test(
     trimmed
   );
 }

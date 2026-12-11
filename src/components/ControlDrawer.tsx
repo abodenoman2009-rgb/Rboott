@@ -1,15 +1,20 @@
 import React from 'react';
 import {
   Activity,
+  BookOpen,
   Cpu,
   Download,
+  ExternalLink,
   Globe,
   History,
   LogIn,
   LogOut,
   Palette,
+  Plus,
+  Search,
   Sparkles,
   Trash2,
+  UserCheck,
   Volume2,
   X,
 } from 'lucide-react';
@@ -25,8 +30,11 @@ import type {
   AnimationState,
   ChatMessage,
   ConversationSummary,
+  KnowledgeEntryItem,
   NetworkTier,
   OutfitId,
+  SearchLogItem,
+  UserMemoryFact,
   UserSettings,
   VoiceId,
 } from '../shared/types';
@@ -59,6 +67,14 @@ interface ControlDrawerProps {
   onDeleteConversation: (convId: string) => void;
   onClearAllMemory: () => void;
   messages: ChatMessage[];
+  memoryFacts?: UserMemoryFact[];
+  onAddMemoryFact?: (category: string, factValue: string) => Promise<string | null>;
+  onDeleteMemoryFact?: (id: number) => void;
+  knowledgeEntries?: KnowledgeEntryItem[];
+  onSearchKnowledge?: (q: string) => void;
+  onAddKnowledgeEntry?: (topic: string, title: string, content: string) => Promise<string | null>;
+  onDeleteKnowledgeEntry?: (id: number) => void;
+  searchLogs?: SearchLogItem[];
 }
 
 const PRIMARY_SWATCHES = ['#565d3f', '#1e293b', '#0f172a', '#eef4ff', '#312e81'];
@@ -90,7 +106,24 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   onDeleteConversation,
   onClearAllMemory,
   messages,
+  memoryFacts = [],
+  onAddMemoryFact,
+  onDeleteMemoryFact,
+  knowledgeEntries = [],
+  onSearchKnowledge,
+  onAddKnowledgeEntry,
+  onDeleteKnowledgeEntry,
+  searchLogs = [],
 }) => {
+  const [newFactText, setNewFactText] = React.useState('');
+  const [newFactCat, setNewFactCat] = React.useState('preference');
+  const [factFeedback, setFactFeedback] = React.useState<string | null>(null);
+  const [knowledgeQuery, setKnowledgeQuery] = React.useState('');
+  const [newKnowledgeTopic, setNewKnowledgeTopic] = React.useState('تقنية ومعلومات');
+  const [newKnowledgeTitle, setNewKnowledgeTitle] = React.useState('');
+  const [newKnowledgeContent, setNewKnowledgeContent] = React.useState('');
+  const [knowledgeFeedback, setKnowledgeFeedback] = React.useState<string | null>(null);
+
   if (!activeTab) return null;
 
   const networkLabel =
@@ -650,6 +683,243 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                   </div>
                 )}
               </section>
+
+              {user && (
+                <>
+                  {/* User-Permitted Personal Memories */}
+                  <section className="space-y-2.5 pt-3 border-t border-slate-800">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-sm font-bold text-cyan-300">
+                        <UserCheck className="w-4 h-4" />
+                        <h3>معلوماتي المحفوظة لدى الرفيق</h3>
+                      </div>
+                      <span className="text-[11px] text-slate-400">محمي ضد البيانات السرية</span>
+                    </div>
+
+                    {onAddMemoryFact && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newFactText.trim()) return;
+                          const err = await onAddMemoryFact(newFactCat, newFactText.trim());
+                          if (err) {
+                            setFactFeedback(err);
+                          } else {
+                            setFactFeedback(null);
+                            setNewFactText('');
+                          }
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <select
+                          value={newFactCat}
+                          onChange={(e) => setNewFactCat(e.target.value)}
+                          aria-label="تصنيف المعلومة"
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-200"
+                        >
+                          <option value="preference">تفضيل</option>
+                          <option value="profile">تعريف</option>
+                          <option value="interest">اهتمام</option>
+                          <option value="goal">هدف</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={newFactText}
+                          onChange={(e) => setNewFactText(e.target.value)}
+                          placeholder="مثال: أحب الإجابات المختصرة"
+                          className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="حفظ المعلومة"
+                          className="p-1.5 rounded-lg bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30 shrink-0"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </form>
+                    )}
+
+                    {factFeedback && (
+                      <p className="text-[11px] text-amber-300">{factFeedback}</p>
+                    )}
+
+                    {memoryFacts.length === 0 ? (
+                      <p className="text-[11px] text-slate-400">
+                        لا توجد معلومات شخصية مضافة بعد. يمكنك كتابتها هنا أو قول «تذكر أن...».
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto robo-scroll">
+                        {memoryFacts.map((fact) => (
+                          <div
+                            key={fact.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-800 bg-slate-900/60 text-xs"
+                          >
+                            <span className="text-slate-200 truncate">{fact.factValue}</span>
+                            {onDeleteMemoryFact && (
+                              <button
+                                type="button"
+                                aria-label="حذف المعلومة"
+                                onClick={() => onDeleteMemoryFact(fact.id)}
+                                className="p-1 text-slate-400 hover:text-rose-400 shrink-0"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Searchable Learned Knowledge & References */}
+                  <section className="space-y-2.5 pt-3 border-t border-slate-800">
+                    <div className="flex items-center gap-1.5 text-sm font-bold text-cyan-300">
+                      <BookOpen className="w-4 h-4" />
+                      <h3>قاعدة المعرفة والمراجع</h3>
+                    </div>
+
+                    {onSearchKnowledge && (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={knowledgeQuery}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setKnowledgeQuery(val);
+                            onSearchKnowledge(val);
+                          }}
+                          placeholder="ابحث داخل المعرفة المحفوظة..."
+                          className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                        />
+                        <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                      </div>
+                    )}
+
+                    {onAddKnowledgeEntry && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newKnowledgeTitle.trim() || !newKnowledgeContent.trim()) return;
+                          const err = await onAddKnowledgeEntry(
+                            newKnowledgeTopic,
+                            newKnowledgeTitle.trim(),
+                            newKnowledgeContent.trim()
+                          );
+                          if (err) {
+                            setKnowledgeFeedback(err);
+                          } else {
+                            setKnowledgeFeedback(null);
+                            setNewKnowledgeTitle('');
+                            setNewKnowledgeContent('');
+                          }
+                        }}
+                        className="space-y-1.5 p-2.5 rounded-xl border border-slate-800 bg-slate-900/50"
+                      >
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={newKnowledgeTopic}
+                            onChange={(e) => setNewKnowledgeTopic(e.target.value)}
+                            placeholder="الموضوع"
+                            className="w-28 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                          />
+                          <input
+                            type="text"
+                            value={newKnowledgeTitle}
+                            onChange={(e) => setNewKnowledgeTitle(e.target.value)}
+                            placeholder="عنوان المعلومة أو المرجع"
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                          />
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={newKnowledgeContent}
+                            onChange={(e) => setNewKnowledgeContent(e.target.value)}
+                            placeholder="تفاصيل الحقيقة أو المرجع الذي يتعلمه الرفيق..."
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30 text-[11px] font-semibold shrink-0"
+                          >
+                            تعليم
+                          </button>
+                        </div>
+                        {knowledgeFeedback && (
+                          <p className="text-[11px] text-amber-300">{knowledgeFeedback}</p>
+                        )}
+                      </form>
+                    )}
+
+                    {knowledgeEntries.length > 0 && (
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto robo-scroll">
+                        {knowledgeEntries.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="p-2 rounded-lg border border-slate-800 bg-slate-900/60 text-xs space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-100 truncate">
+                                {entry.title}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] text-cyan-300">{entry.topic}</span>
+                                {onDeleteKnowledgeEntry && (
+                                  <button
+                                    type="button"
+                                    aria-label={`حذف ${entry.title}`}
+                                    onClick={() => onDeleteKnowledgeEntry(entry.id)}
+                                    className="p-0.5 text-slate-400 hover:text-rose-400"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-[11px] text-slate-300 line-clamp-2">
+                              {entry.content}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Web Search History */}
+                  {searchLogs.length > 0 && (
+                    <section className="space-y-2 pt-3 border-t border-slate-800">
+                      <div className="flex items-center gap-1.5 text-sm font-bold text-cyan-300">
+                        <Search className="w-4 h-4" />
+                        <h3>سجل البحث المباشر</h3>
+                      </div>
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto robo-scroll">
+                        {searchLogs.slice(0, 8).map((log) => (
+                          <div
+                            key={log.id}
+                            className="p-2 rounded-lg border border-slate-800 bg-slate-900/50 text-xs space-y-1"
+                          >
+                            <div className="font-semibold text-slate-100 truncate">
+                              {log.queryText}
+                            </div>
+                            {log.sources[0] && (
+                              <a
+                                href={log.sources[0].url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:underline truncate max-w-full"
+                              >
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{log.sources[0].title}</span>
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </>
+              )}
             </>
           )}
         </div>

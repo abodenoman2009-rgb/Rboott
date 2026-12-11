@@ -128,9 +128,52 @@ export interface ChatMessage {
 export interface ConversationSummary {
   id: string;
   title: string;
+  topic?: string;
+  activeContext?: string;
   dialect: string;
   language: string;
   messageCount: number;
   lastMessagePreview: string;
   updatedAt: number;
 }
+
+export interface UserMemoryFact {
+  id: number;
+  category: string;
+  factKey: string;
+  factValue: string;
+  isPermitted: boolean;
+  updatedAt: number;
+}
+
+export interface KnowledgeEntryItem {
+  id: number;
+  topic: string;
+  title: string;
+  content: string;
+  keywords: string;
+  sourceUrl?: string;
+  confidence: number;
+  accessCount: number;
+  updatedAt: number;
+}
+
+export interface SearchLogItem {
+  id: number;
+  queryText: string;
+  summary: string;
+  sources: SearchSource[];
+  hitCount: number;
+  lastUsedAt: number;
+}
+
+export interface ConnectionHealthState {
+  online: boolean;
+  serverReady: boolean;
+  aiReady: boolean | null;
+  dbReady: boolean | null;
+  latencyMs: number | null;
+  reconnecting: boolean;
+  lastCheckedAt: number | null;
+}
+

@@ -180,6 +180,17 @@ export function extractSpeakablePhrase(
     }
   }
 
+  // If a single long sentence exceeds 55 characters, split cleanly at a natural pause (comma/semicolon/colon) so TTS starts early
+  const pauseRegex = /[،,;؛:]+(?=\s|$)/g;
+  while ((match = pauseRegex.exec(trimmed)) !== null) {
+    const endIdx = match.index + match[0].length;
+    const candidate = trimmed.slice(0, endIdx).trim();
+    if (candidate.length >= 55) {
+      const rest = trimmed.slice(endIdx).trimStart();
+      return { phrase: candidate, rest };
+    }
+  }
+
   return { phrase: null, rest: text };
 }
 
