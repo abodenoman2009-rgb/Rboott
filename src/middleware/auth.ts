@@ -56,8 +56,12 @@ export const optionalAuth = async (
     next();
     return;
   } catch (error) {
-    console.error('Error verifying optional Firebase ID token:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    console.warn(
+      'Optional Firebase ID token ignored:',
+      error instanceof Error ? error.message : 'invalid token'
+    );
+    req.user = undefined;
+    next();
     return;
   }
 };

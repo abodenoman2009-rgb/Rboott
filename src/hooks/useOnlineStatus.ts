@@ -106,6 +106,7 @@ export function useNetworkAdaptive() {
         const probe = await fetchJsonWithWarmupRetry<{
           ok?: boolean;
           hasApiKey?: boolean;
+          dbReady?: boolean;
         }>(
           '/api/health',
           {
@@ -129,7 +130,7 @@ export function useNetworkAdaptive() {
             online: true,
             serverReady: true,
             aiReady: typeof probe.data.hasApiKey === 'boolean' ? probe.data.hasApiKey : null,
-            dbReady: null,
+            dbReady: typeof probe.data.dbReady === 'boolean' ? probe.data.dbReady : null,
             latencyMs: rtt,
             reconnecting: false,
             lastCheckedAt: Date.now(),

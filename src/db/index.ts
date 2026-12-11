@@ -26,3 +26,33 @@ export const createPool = () => {
 
 const pool = createPool();
 export const db = drizzle(pool, { schema });
+
+let lastDbHealth: { ok: boolean; checkedAt: number } = { ok: false, checkedAt: 0 };
+
+export async function checkSqlHealth(): Promise<boolean> {
+  const now = Date.now();
+  if (now - lastDbHealth.checkedAt < 15_000) {
+    return lastDbHealth.ok;
+  }
+  try {
+    await Promise.race([
+      pool.query('SELECT 1'),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('SQL health timeout')), 1500)
+      ),
+    ]);
+    lastDbHealth = { ok: true, checkedAt: now };
+    return true;
+  } catch {
+    lastDbHealth = { ok: false, checkedAt: now };
+    return false;
+  }
+}
+
+export async function closePool(): Promise<void> {
+  if (global._postgresPool) {
+    const target = global._postgresPool;
+    global._postgresPool = undefined;
+    await target.end().catch(() => {});
+  }
+}
