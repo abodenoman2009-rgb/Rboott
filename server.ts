@@ -22,6 +22,13 @@ import {
 } from './src/shared/catalog.ts';
 import { shouldTriggerWebSearch } from './src/shared/commands.ts';
 import { createMetaTagStripper } from './src/shared/streamingMeta.ts';
+import {
+  base64ToUint8Array,
+  isWavBytes,
+  parseSampleRateFromMime,
+  uint8ToBase64,
+  wrapPcm16ToWavBytes,
+} from './src/shared/safeCodec.ts';
 import type {
   AnimationState,
   ArabicDialectId,
@@ -33,39 +40,59 @@ import type {
 } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+function getGeminiApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.API_KEY ||
+    ''
+  ).trim();
+}
 
-const ai = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+let cachedGeminiKey = '';
+let cachedDefaultAi: GoogleGenAI | null = null;
+let cachedV1BetaAi: GoogleGenAI | null = null;
 
-// Dedicated v1beta clients for Gemini 3.8 TTS, Gemini 3.5 Transcribe, and Gemini 4 Live API
-const ttsAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function getAiClients(): {
+  apiKey: string;
+  ai: GoogleGenAI;
+  ttsAi: GoogleGenAI;
+  transcribeAi: GoogleGenAI;
+  liveAi: GoogleGenAI;
+} | null {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return null;
+  if (apiKey !== cachedGeminiKey || !cachedDefaultAi || !cachedV1BetaAi) {
+    cachedGeminiKey = apiKey;
+    cachedDefaultAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+    // Dedicated v1beta client for Gemini 3.8 TTS, Gemini 3.5 Transcribe, and Gemini 4 Live API
+    cachedV1BetaAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+  }
+  return {
+    apiKey,
+    ai: cachedDefaultAi,
+    ttsAi: cachedV1BetaAi,
+    transcribeAi: cachedV1BetaAi,
+    liveAi: cachedV1BetaAi,
+  };
+}
 
-const transcribeAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const liveAi = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function getFallbackVoiceName(voiceName: string): string {
+  if (voiceName === 'Leda') return 'Kore';
+  if (voiceName === 'Orus') return 'Fenrir';
+  return 'Zephyr';
+}
 
 const VALID_ANIMATIONS = new Set<AnimationState>([
   'idle',
@@ -392,10 +419,16 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
       message: 'الخدمة تشهد ضغطاً مؤقتاً الآن. يرجى إعادة المحاولة خلال ثوانٍ.',
     };
   }
-  if (code === 403 || code === 400 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(innerMsg)) {
+  if (code === 403 || /API_KEY_INVALID|PERMISSION_DENIED|API key not valid/i.test(innerMsg)) {
     return {
-      status: code,
+      status: code === 400 ? 403 : code,
       message: 'تعذر التحقق من مفتاح الخدمة في إعدادات الخادم (Settings > Secrets).',
+    };
+  }
+  if (code === 400) {
+    return {
+      status: 400,
+      message: 'تعذر معالجة صيغة الطلب لدى مزود الذكاء الاصطناعي. تأكد من صحة المدخلات وحاول مجدداً.',
     };
   }
 
@@ -431,14 +464,59 @@ function writeSseEvent(res: Response, event: string, data: unknown) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+function sanitizeHostHeader(rawHost: string | string[] | undefined): string {
+  const first = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+  const cleaned = (first || 'localhost').split(',')[0].trim();
+  return cleaned || 'localhost';
+}
+
+function sanitizeChatHistory(
+  history: unknown
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  if (!Array.isArray(history)) return [];
+  const normalized: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const item of history.slice(-14)) {
+    if (!item || typeof item !== 'object') continue;
+    const rawText = String((item as { text?: unknown }).text ?? '').trim();
+    if (!rawText) continue;
+    const role: 'user' | 'model' =
+      (item as { role?: unknown }).role === 'assistant' ? 'model' : 'user';
+    normalized.push({
+      role,
+      parts: [{ text: rawText.slice(0, 1500) }],
+    });
+  }
+  return normalized;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Explicit CORS / preflight support on API routes so iOS/embedded WebViews never fail preflight
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '16mb' }));
   app.use('/api', rateLimitApi);
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, hasApiKey: Boolean(GEMINI_API_KEY) });
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ ok: true, hasApiKey: Boolean(getGeminiApiKey()) });
   });
 
   // 1A. Ultra-Fast Streaming AI Chat (SSE) + Multimodal Image + Google Search + URL Context
@@ -454,10 +532,15 @@ async function startServer() {
     });
 
     try {
-      if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      const clients = getAiClients();
+      if (!clients) {
+        res.status(503).json({
+          error:
+            'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم. يرجى إضافته في إعدادات Secrets.',
+        });
         return;
       }
+      const { ai } = clients;
 
       const {
         message = '',
@@ -523,12 +606,7 @@ async function startServer() {
         text: trimmedMessage || 'حلل هذه الصورة واشرح محتواها بوضوح.',
       });
 
-      const safeHistory = Array.isArray(history)
-        ? history.slice(-12).map((item) => ({
-            role: item.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: String(item.text ?? '').slice(0, 1500) }],
-          }))
-        : [];
+      const safeHistory = sanitizeChatHistory(history);
 
       const contents = [...safeHistory, { role: 'user', parts: userParts }];
 
@@ -551,7 +629,11 @@ async function startServer() {
       const fallbackModel =
         primaryModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
 
-      const runStream = async (modelName: string, firstChunkTimeoutMs?: number) => {
+      const runStream = async (
+        modelName: string,
+        firstChunkTimeoutMs?: number,
+        enableTools = true
+      ) => {
         const isGemini4 = modelName.startsWith('gemini-4');
         const attemptAbort = new AbortController();
         const forwardAbort = () => attemptAbort.abort();
@@ -567,6 +649,8 @@ async function startServer() {
           }, firstChunkTimeoutMs);
         }
 
+        const activeTools = enableTools ? tools : undefined;
+
         try {
           const stream = await ai.models.generateContentStream({
             model: modelName,
@@ -575,7 +659,7 @@ async function startServer() {
               abortSignal: attemptAbort.signal,
               systemInstruction,
               ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-              ...(tools ? { tools } : {}),
+              ...(activeTools ? { tools: activeTools } : {}),
             },
           });
 
@@ -624,7 +708,7 @@ async function startServer() {
               detectedLanguage: finished.meta.detectedLanguage,
               detectedDialect: finished.meta.detectedDialect,
               sources: collectedSources.slice(0, 8),
-              usedSearch: useSearch || collectedSources.length > 0,
+              usedSearch: Boolean(activeTools) && (useSearch || collectedSources.length > 0),
               modelUsed: modelName,
               emittedAny,
             });
@@ -636,19 +720,31 @@ async function startServer() {
       };
 
       try {
-        await runStream(primaryModel, primaryModel === 'gemini-4-hydrogen' ? 5000 : undefined);
+        await runStream(
+          primaryModel,
+          primaryModel === 'gemini-4-hydrogen' ? 7000 : 12000,
+          true
+        );
       } catch (primaryErr) {
         if (clientClosed) return;
         if (primaryModel === 'gemini-4-hydrogen') {
           hydrogenCoolUntil = Date.now() + 90_000;
         }
+        const rawErrMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
         const isTimeoutAbort =
           primaryErr instanceof Error &&
-          (primaryErr.name === 'AbortError' || /503|timeout/i.test(primaryErr.message));
-        if (!isRetryableUpstreamError(primaryErr) && !isTimeoutAbort) {
+          (primaryErr.name === 'AbortError' || /503|timeout/i.test(rawErrMsg));
+        const isToolOrConfigError = Boolean(tools) && /tool|search|url_context|unsupported|400/i.test(rawErrMsg);
+        if (!isRetryableUpstreamError(primaryErr) && !isTimeoutAbort && !isToolOrConfigError) {
           throw primaryErr;
         }
-        await runStream(fallbackModel);
+        try {
+          await runStream(fallbackModel, 14000, !isToolOrConfigError);
+        } catch (fallbackErr) {
+          if (clientClosed || !tools) throw fallbackErr;
+          // Final graceful fallback: answer without web search tools if grounding itself failed
+          await runStream(fallbackModel, 14000, false);
+        }
       }
 
       if (!clientClosed && !res.writableEnded) {
@@ -669,10 +765,15 @@ async function startServer() {
   // 1B. Standard Non-Streaming Chat Endpoint (Preserved for compatibility + URL/Function Calling)
   app.post('/api/chat', async (req, res) => {
     try {
-      if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      const clients = getAiClients();
+      if (!clients) {
+        res.status(503).json({
+          error:
+            'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم. يرجى إضافته في إعدادات Secrets.',
+        });
         return;
       }
+      const { ai } = clients;
 
       const {
         message = '',
@@ -739,10 +840,7 @@ async function startServer() {
       });
 
       const contents = [
-        ...(Array.isArray(history) ? history.slice(-12) : []).map((item) => ({
-          role: item.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: String(item.text ?? '').slice(0, 1500) }],
-        })),
+        ...sanitizeChatHistory(history),
         { role: 'user', parts: userParts },
       ];
 
@@ -755,6 +853,7 @@ async function startServer() {
         useSearch && hasUrls ? { includeServerSideToolInvocations: true } : undefined;
 
       let response;
+      let searchSucceeded = Boolean(useSearch);
       try {
         response = await ai.models.generateContent({
           model: networkTier === 'slow' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
@@ -799,18 +898,31 @@ async function startServer() {
           });
         }
       } catch (primaryErr) {
-        if (!isRetryableUpstreamError(primaryErr)) {
+        const rawErrMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
+        const isToolErr = Boolean(tools) && /tool|search|url_context|unsupported|400/i.test(rawErrMsg);
+        if (!isRetryableUpstreamError(primaryErr) && !isToolErr) {
           throw primaryErr;
         }
-        await new Promise((r) => setTimeout(r, 400));
-        response = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents,
-          config: {
-            systemInstruction,
-            ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          },
-        });
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          response = await ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents,
+            config: {
+              systemInstruction,
+              ...(useSearch && !isToolErr ? { tools: [{ googleSearch: {} }] } : {}),
+            },
+          });
+          if (isToolErr) searchSucceeded = false;
+        } catch (fallbackErr) {
+          if (!useSearch) throw fallbackErr;
+          searchSucceeded = false;
+          response = await ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents,
+            config: { systemInstruction },
+          });
+        }
       }
 
       const rawText = response.text ?? '';
@@ -826,7 +938,7 @@ async function startServer() {
         detectedLanguage: parsed.detectedLanguage,
         detectedDialect: parsed.detectedDialect,
         sources,
-        usedSearch: useSearch || sources.length > 0,
+        usedSearch: searchSucceeded || sources.length > 0,
       });
     } catch (error) {
       safeLogError('Chat API error:', error);
@@ -848,10 +960,15 @@ async function startServer() {
     });
 
     try {
-      if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      const clients = getAiClients();
+      if (!clients) {
+        res.status(503).json({
+          error:
+            'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم. يرجى إضافته في إعدادات Secrets.',
+        });
         return;
       }
+      const { ttsAi } = clients;
 
       const {
         text,
@@ -885,7 +1002,10 @@ async function startServer() {
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
-      const runTtsStream = async (modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') => {
+      const runTtsStream = async (
+        modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+        voiceName = preset.geminiVoiceName
+      ) => {
         const stream = await ttsAi.models.generateContentStream({
           model: modelName,
           contents: [
@@ -907,7 +1027,7 @@ async function startServer() {
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
-                  voiceName: preset.geminiVoiceName,
+                  voiceName,
                 },
               },
             },
@@ -933,14 +1053,19 @@ async function startServer() {
 
       let emitted = 0;
       try {
-        emitted = await runTtsStream(preset.ttsModel);
+        emitted = await runTtsStream(preset.ttsModel, preset.geminiVoiceName);
       } catch (primaryErr) {
         if (clientClosed) return;
-        if (!isRetryableUpstreamError(primaryErr)) {
+        const errStr = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
+        const isVoiceErr = /voice|prebuilt|INVALID_ARGUMENT|\b400\b/i.test(errStr);
+        if (!isRetryableUpstreamError(primaryErr) && !isVoiceErr) {
           throw primaryErr;
         }
         await new Promise((r) => setTimeout(r, 250));
-        emitted = await runTtsStream(alternateModel);
+        emitted = await runTtsStream(
+          isVoiceErr ? preset.ttsModel : alternateModel,
+          isVoiceErr ? getFallbackVoiceName(preset.geminiVoiceName) : preset.geminiVoiceName
+        );
       }
 
       if (!clientClosed && !res.writableEnded) {
@@ -966,10 +1091,15 @@ async function startServer() {
   // 2B. Unary WAV Gemini 3.8 Text-to-Speech (Preserved with smart model fallback)
   app.post('/api/tts', async (req, res) => {
     try {
-      if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      const clients = getAiClients();
+      if (!clients) {
+        res.status(503).json({
+          error:
+            'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم. يرجى إضافته في إعدادات Secrets.',
+        });
         return;
       }
+      const { ttsAi } = clients;
 
       const {
         text,
@@ -997,7 +1127,10 @@ async function startServer() {
               ? ' Excited, amazed tone.'
               : '';
 
-      const callTts = (modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') =>
+      const callTts = (
+        modelName: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+        voiceName = preset.geminiVoiceName
+      ) =>
         ttsAi.models.generateContent({
           model: modelName,
           contents: [
@@ -1018,7 +1151,7 @@ async function startServer() {
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
-                  voiceName: preset.geminiVoiceName,
+                  voiceName,
                 },
               },
             },
@@ -1032,25 +1165,40 @@ async function startServer() {
 
       let response;
       try {
-        response = await callTts(preset.ttsModel);
+        response = await callTts(preset.ttsModel, preset.geminiVoiceName);
       } catch (primaryErr) {
-        if (!isRetryableUpstreamError(primaryErr)) {
+        const errStr = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
+        const isVoiceErr = /voice|prebuilt|INVALID_ARGUMENT|\b400\b/i.test(errStr);
+        if (!isRetryableUpstreamError(primaryErr) && !isVoiceErr) {
           throw primaryErr;
         }
         await new Promise((r) => setTimeout(r, 250));
-        response = await callTts(alternateModel);
+        response = await callTts(
+          isVoiceErr ? preset.ttsModel : alternateModel,
+          isVoiceErr ? getFallbackVoiceName(preset.geminiVoiceName) : preset.geminiVoiceName
+        );
       }
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      const audioPart = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const base64Audio = audioPart?.data;
 
       if (!base64Audio) {
         res.status(502).json({ error: 'TTS model returned no audio data.' });
         return;
       }
 
+      // Wrap raw PCM (audio/L16 or audio/pcm) in a proper 44-byte RIFF/WAVE header so decodeAudioData works across iOS Safari & Chrome
+      const rawBytes = base64ToUint8Array(base64Audio);
+      const wavBytes = isWavBytes(rawBytes)
+        ? rawBytes
+        : wrapPcm16ToWavBytes(
+            rawBytes,
+            parseSampleRateFromMime(audioPart?.mimeType, 24000)
+          );
+      const finalBase64 = isWavBytes(rawBytes) ? base64Audio : uint8ToBase64(wavBytes);
+
       res.json({
-        audioBase64: base64Audio,
+        audioBase64: finalBase64,
         mimeType: 'audio/wav',
         voiceName: preset.geminiVoiceName,
       });
@@ -1064,10 +1212,15 @@ async function startServer() {
   // 3. Speech-to-Text Transcription (Multilingual & Arabic Dialects via v1beta)
   app.post('/api/transcribe', async (req, res) => {
     try {
-      if (!GEMINI_API_KEY) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      const clients = getAiClients();
+      if (!clients) {
+        res.status(503).json({
+          error:
+            'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم. يرجى إضافته في إعدادات Secrets.',
+        });
         return;
       }
+      const { ai, transcribeAi } = clients;
 
       const { audioBase64, mimeType = 'audio/webm', languageHint = 'auto' } = req.body as {
         audioBase64?: string;
@@ -1080,10 +1233,14 @@ async function startServer() {
         return;
       }
 
-      const safeMimeType =
+      const rawBaseMime =
         typeof mimeType === 'string' && mimeType.trim()
           ? mimeType.split(';')[0].trim().toLowerCase()
           : 'audio/webm';
+      const safeMimeType =
+        rawBaseMime === 'video/mp4' || rawBaseMime === 'audio/x-m4a' || rawBaseMime === 'audio/m4a'
+          ? 'audio/mp4'
+          : rawBaseMime;
 
       if (!/^audio\/[a-z0-9.+-]+$/i.test(safeMimeType)) {
         res.status(400).json({ error: 'Valid audio mimeType is required.' });
@@ -1132,22 +1289,35 @@ async function startServer() {
   // 4. Real-Time Bidirectional Gemini 4 Live API WebSocket Bridge (/api/live)
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (request, socket, head) => {
-    const pathname = new URL(request.url ?? '/', `http://${request.headers.host}`).pathname;
-    if (pathname === '/api/live') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
+    try {
+      const host = sanitizeHostHeader(request.headers.host);
+      const pathname = new URL(request.url ?? '/', `http://${host}`).pathname;
+      if (pathname === '/api/live') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
     }
   });
 
   wss.on('connection', async (clientWs: WebSocket, req) => {
-    if (!GEMINI_API_KEY) {
-      clientWs.send(JSON.stringify({ error: 'GEMINI_API_KEY is not configured.' }));
+    const clients = getAiClients();
+    if (!clients) {
+      clientWs.send(
+        JSON.stringify({
+          error: 'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مُعد على الخادم.',
+          code: 503,
+        })
+      );
       clientWs.close();
       return;
     }
+    const { liveAi } = clients;
 
-    const reqUrl = new URL(req.url ?? '/api/live', `http://${req.headers.host}`);
+    const host = sanitizeHostHeader(req.headers.host);
+    const reqUrl = new URL(req.url ?? '/api/live', `http://${host}`);
     const voiceId = (reqUrl.searchParams.get('voiceId') || 'young_man') as VoiceId;
     const dialect = (reqUrl.searchParams.get('dialect') || 'auto') as ArabicDialectId;
     const language = (reqUrl.searchParams.get('language') || 'auto') as LanguageId;
@@ -1339,11 +1509,36 @@ async function startServer() {
     });
   });
 
+  // Ensure /api/* NEVER falls through to HTML SPA fallback or Express default HTML error pages
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'نقطة الاتصال المطلوبة غير موجودة (404).' });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    safeLogError('Express API middleware error:', err);
+    if (res.headersSent) return;
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? ((err as { status: number }).status)
+        : 500;
+    const message =
+      status === 413
+        ? 'حجم البيانات المرسلة كبير جداً.'
+        : status === 400
+          ? 'صيغة الطلب المرسل غير صالحة.'
+          : 'حدث خطأ داخلي في الخادم. حاول مرة أخرى.';
+    res.status(status).json({ error: message });
+  });
+
   // Mount Vite middlewares in development, or serve static dist/ in production
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

@@ -11,8 +11,10 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Pause,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Send,
   Sparkles,
@@ -32,6 +34,14 @@ import {
   parseMovementCommand,
   shouldTriggerWebSearch,
 } from './shared/commands';
+import { buildAdaptiveContextPayload } from './shared/contextMemory';
+import {
+  fetchJsonWithWarmupRetry,
+  isMissingApiKeyError,
+  safeParseJsonText,
+  safeParseResponseJson,
+} from './shared/safeCodec';
+import { extractSpeakablePhrase } from './shared/streamingMeta';
 import type {
   AnimationState,
   ChatMessage,
@@ -84,7 +94,7 @@ interface PendingImage {
 }
 
 export default function App() {
-  const { isOnline, networkTier } = useNetworkAdaptive();
+  const { isOnline, networkTier, reportLatencySample } = useNetworkAdaptive();
   const [volume, setVolume] = useState<number>(1);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -113,6 +123,7 @@ export default function App() {
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [serverWarming, setServerWarming] = useState(false);
 
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [showTranscript, setShowTranscript] = useState(false);
@@ -124,7 +135,14 @@ export default function App() {
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
-  const inFlightRef = useRef(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const activeTurnSeqRef = useRef(0);
+  const lastFailedTurnRef = useRef<{
+    text: string;
+    forceSearch: boolean;
+    fromVoice: boolean;
+    image: PendingImage | null;
+  } | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -132,6 +150,10 @@ export default function App() {
   messagesRef.current = messages;
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
+  const robotModeRef = useRef(robotMode);
+  robotModeRef.current = robotMode;
+  const animationRef = useRef(animation);
+  animationRef.current = animation;
 
   // Firebase Auth subscription & remote profile/history sync
   useEffect(() => {
@@ -166,6 +188,36 @@ export default function App() {
   useEffect(() => {
     saveLocalSettings(settings);
   }, [settings]);
+
+  // Proactive backend warmup/readiness check (wakes proxy before first message, retries HTML warmup)
+  useEffect(() => {
+    if (!isOnline) {
+      setServerWarming(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    let cancelled = false;
+    (async () => {
+      try {
+        const probe = await fetchJsonWithWarmupRetry<{ ok?: boolean; hasApiKey?: boolean }>(
+          '/api/health',
+          { method: 'GET', timeoutMs: 8_000, maxRetries: 2, retryDelayMs: 1200 },
+          ctrl.signal
+        );
+        if (!cancelled) {
+          setServerWarming(!probe.ok && Boolean(probe.isHtmlError));
+        }
+      } catch {
+        if (!cancelled) {
+          setServerWarming(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [isOnline]);
 
   const handleUpdateSettings = useCallback(
     (patch: Partial<UserSettings>) => {
@@ -209,12 +261,15 @@ export default function App() {
   }, []);
 
   const persistTurnIfAllowed = useCallback(
-    async (userMsg: ChatMessage, botMsg: ChatMessage) => {
+    async (
+      priorMessages: ChatMessage[],
+      userMsg: ChatMessage,
+      botMsg: ChatMessage
+    ) => {
       const convId = activeConvIdRef.current;
-      const prevMsgs = messagesRef.current;
-      const isNew = prevMsgs.length === 0;
+      const isNew = priorMessages.length === 0;
       const title =
-        prevMsgs.find((m) => m.role === 'user')?.text.slice(0, 60) ||
+        priorMessages.find((m) => m.role === 'user')?.text.slice(0, 60) ||
         userMsg.text.slice(0, 60);
 
       if (saveMemory) {
@@ -224,7 +279,7 @@ export default function App() {
             title,
             dialect: settingsRef.current.dialect,
             language: settingsRef.current.language,
-            messageCount: prevMsgs.length + 2,
+            messageCount: priorMessages.length + 2,
             lastMessagePreview: botMsg.text.slice(0, 120),
             updatedAt: Date.now(),
           },
@@ -232,7 +287,7 @@ export default function App() {
         ];
         setConversations(nextConvs);
         const cache = loadLocalCache();
-        cache.messagesByConv[convId] = [...prevMsgs, userMsg, botMsg];
+        cache.messagesByConv[convId] = [...priorMessages, userMsg, botMsg];
         saveLocalCache(nextConvs, cache.messagesByConv);
       }
 
@@ -245,7 +300,7 @@ export default function App() {
             title,
             dialect: settingsRef.current.dialect,
             language: settingsRef.current.language,
-            previousCount: prevMsgs.length,
+            previousCount: priorMessages.length,
             userMessage: userMsg,
             assistantMessage: botMsg,
           });
@@ -257,16 +312,31 @@ export default function App() {
     [conversations, saveMemory, user]
   );
 
+  const handleLiveUserTranscript = useCallback((text: string, isFinal?: boolean) => {
+    if (!isFinal || !text.trim()) return;
+    const userMsg: ChatMessage = {
+      id: makeId('msg'),
+      role: 'user',
+      text: text.trim(),
+      animation: 'listening',
+      emotion: 'listening',
+      sources: [],
+      timestamp: Date.now(),
+    };
+    setMessages((prev) => [...prev, userMsg]);
+  }, []);
+
   const handleLiveModelTranscript = useCallback(
-    (text: string, isFinal?: boolean) => {
-      if (!isFinal) return;
+    (text: string, isFinal?: boolean, sources?: SearchSource[]) => {
+      if (!isFinal || !text.trim()) return;
       const botMsg: ChatMessage = {
         id: makeId('msg'),
         role: 'assistant',
-        text,
+        text: text.trim(),
         animation,
         emotion,
-        sources: [],
+        sources: sources ?? [],
+        usedSearch: Boolean(sources && sources.length > 0),
         timestamp: Date.now(),
       };
       setMessages((prev) => [...prev, botMsg]);
@@ -283,7 +353,12 @@ export default function App() {
   );
 
   const processInputRef = useRef<
-    (text: string, forceSearch?: boolean, fromVoice?: boolean) => Promise<void>
+    (
+      text: string,
+      forceSearch?: boolean,
+      fromVoice?: boolean,
+      overrideImage?: PendingImage | null
+    ) => Promise<void>
   >(async () => {});
 
   const audioEngine = useAudioEngine({
@@ -291,20 +366,36 @@ export default function App() {
     volume,
     networkTier,
     onUserTranscript: async (transcript) => {
-      await processInputRef.current(transcript, false, true);
+      await processInputRef.current(transcript, webSearchMode, true);
     },
+    onLiveUserTranscript: handleLiveUserTranscript,
     onLiveModelTranscript: handleLiveModelTranscript,
     onLiveAnimation: handleLiveAnimation,
     onError: (msg) => {
       setErrorBanner(msg);
-      setAnimation('error');
-      setEmotion('error');
-      setRobotMode('error');
+      const curAnim = animationRef.current;
+      const keepActiveMovement =
+        lastFailedTurnRef.current === null &&
+        curAnim !== 'idle' &&
+        curAnim !== 'thinking' &&
+        curAnim !== 'searching' &&
+        curAnim !== 'listening';
+      if (!keepActiveMovement) {
+        setAnimation('error');
+        setEmotion('error');
+        setRobotMode('error');
+      } else {
+        setRobotMode('idle');
+      }
     },
   });
 
   // Sync visual state with audio engine status
   useEffect(() => {
+    if (!isOnline) {
+      setRobotMode('offline');
+      return;
+    }
     if (audioEngine.isRecording || audioEngine.isLiveConnected) {
       setRobotMode('listening');
       if (animation === 'idle' || animation === 'sleeping' || animation === 'error') {
@@ -314,9 +405,7 @@ export default function App() {
     } else if (audioEngine.isSpeaking) {
       setRobotMode('talking');
     } else if (!isSending && !audioEngine.isTranscribing) {
-      if (robotMode !== 'error') {
-        setRobotMode('idle');
-      }
+      setRobotMode((prev) => (prev === 'error' ? 'error' : 'idle'));
     }
   }, [
     animation,
@@ -324,8 +413,8 @@ export default function App() {
     audioEngine.isRecording,
     audioEngine.isSpeaking,
     audioEngine.isTranscribing,
+    isOnline,
     isSending,
-    robotMode,
   ]);
 
   const handleTriggerAnimation = useCallback((anim: AnimationState) => {
@@ -416,19 +505,38 @@ export default function App() {
   );
 
   const processUserMessage = useCallback(
-    async (rawInput: string, forceSearch = false, fromVoice = false) => {
+    async (
+      rawInput: string,
+      forceSearch = false,
+      fromVoice = false,
+      overrideImage: PendingImage | null = null
+    ) => {
       const text = rawInput.trim();
-      const attachedImage = pendingImage;
-      if ((!text && !attachedImage) || inFlightRef.current) return;
+      const attachedImage = overrideImage ?? pendingImage;
+      if (!text && !attachedImage) return;
 
-      inFlightRef.current = true;
+      // Supersede any stale in-flight request so no user message is ever ignored
+      chatAbortRef.current?.abort();
+      const turnSeq = ++activeTurnSeqRef.current;
+      const turnAbort = new AbortController();
+      chatAbortRef.current = turnAbort;
+
       audioEngine.primeAudio();
       setErrorBanner(null);
       audioEngine.stopSpeaking();
 
       const displayPrompt = text || 'حلل هذه الصورة واشرح محتواها.';
+      const rawPrior = messagesRef.current.filter((m) => !m.streaming);
+      const lastPrior = rawPrior[rawPrior.length - 1];
+      const isRetryingLastUserMsg = Boolean(
+        lastFailedTurnRef.current &&
+          lastPrior &&
+          lastPrior.role === 'user' &&
+          lastPrior.text === displayPrompt
+      );
+      const priorMessages = isRetryingLastUserMsg ? rawPrior.slice(0, -1) : rawPrior;
       const userMsg: ChatMessage = {
-        id: makeId('msg'),
+        id: isRetryingLastUserMsg && lastPrior ? lastPrior.id : makeId('msg'),
         role: 'user',
         text: displayPrompt,
         animation: 'listening',
@@ -438,9 +546,15 @@ export default function App() {
         imagePreviewUrl: attachedImage?.dataUrl,
       };
 
-      setMessages((prev) => [...prev, userMsg]);
+      setMessages([...priorMessages, userMsg]);
       setInputText('');
-      setPendingImage(null);
+      if (!overrideImage) setPendingImage(null);
+      lastFailedTurnRef.current = {
+        text: displayPrompt,
+        forceSearch,
+        fromVoice,
+        image: attachedImage,
+      };
 
       try {
         // 1. Check immediate 3D movement command (never confused with normal questions)
@@ -462,10 +576,11 @@ export default function App() {
               sources: [],
               timestamp: Date.now(),
             };
-            setMessages((prev) => [...prev, botMsg]);
-            await persistTurnIfAllowed(userMsg, botMsg);
+            lastFailedTurnRef.current = null;
+            setMessages([...priorMessages, userMsg, botMsg]);
+            await persistTurnIfAllowed(priorMessages, userMsg, botMsg);
             await audioEngine.speakText(replyText, undefined, botMsg.emotion, botMsg.id);
-            if (fromVoice && settingsRef.current.continuousMode) {
+            if (fromVoice && settingsRef.current.continuousMode && turnSeq === activeTurnSeqRef.current) {
               audioEngine.startRecording();
             }
             return;
@@ -481,7 +596,7 @@ export default function App() {
         if (!isOnline) {
           setAnimation('error');
           setEmotion('error');
-          setRobotMode('error');
+          setRobotMode('offline');
           setErrorBanner(
             'أنت غير متصل بالإنترنت حالياً. المحادثة الذكية والبحث المباشر يحتاجان إلى اتصال بالإنترنت، بينما يمكنك استعراض سجل المحادثات المحفوظ محلياً.'
           );
@@ -494,62 +609,280 @@ export default function App() {
         setAnimation(willSearch ? 'searching' : 'thinking');
         setEmotion(willSearch ? 'searching' : 'thinking');
 
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: displayPrompt,
-            history: messagesRef.current.slice(-12).map((m) => ({
-              role: m.role,
-              text: m.text,
-            })),
-            language: settingsRef.current.language,
-            dialect: switchedDialect ?? settingsRef.current.dialect,
-            autoDetectLang: settingsRef.current.autoDetectLang,
-            forceSearch,
-            image: attachedImage
-              ? { data: attachedImage.base64, mimeType: attachedImage.mimeType }
-              : null,
-          }),
+        const activeDialect = switchedDialect ?? settingsRef.current.dialect;
+        const contextPayload = buildAdaptiveContextPayload(priorMessages, networkTier);
+        const requestBody = JSON.stringify({
+          message: displayPrompt,
+          history: contextPayload.history,
+          contextSummary: contextPayload.contextSummary,
+          language: settingsRef.current.language,
+          dialect: activeDialect,
+          autoDetectLang: settingsRef.current.autoDetectLang,
+          forceSearch,
+          networkTier,
+          image: attachedImage
+            ? { data: attachedImage.base64, mimeType: attachedImage.mimeType }
+            : null,
         });
 
-        const data = (await res.json()) as {
-          reply?: string;
-          animation?: AnimationState;
-          emotion?: EmotionState;
-          sources?: SearchSource[];
-          usedSearch?: boolean;
-          error?: string;
+        const startedAt = performance.now();
+        let firstTextMs: number | undefined;
+        let fullReply = '';
+        let botAnim: AnimationState = 'talking';
+        let botEmotion: EmotionState = 'happy';
+        let sources: SearchSource[] = [];
+        let usedSearch = willSearch;
+        let usedUnaryFallback = false;
+
+        const botMsgId = makeId('msg');
+        const initialBotMsg: ChatMessage = {
+          id: botMsgId,
+          role: 'assistant',
+          text: '',
+          animation: 'talking',
+          emotion: 'happy',
+          sources: [],
+          usedSearch: willSearch,
+          timestamp: Date.now(),
+          streaming: true,
         };
 
-        if (!res.ok) {
-          throw new Error(data.error || 'تعذر الحصول على رد من الذكاء الاصطناعي.');
+        const speechSession = audioEngine.beginSpeechStreamSession(
+          'happy',
+          botMsgId,
+          () => {
+            if (turnSeq === activeTurnSeqRef.current) {
+              setRobotMode('talking');
+            }
+          }
+        );
+
+        const upsertStreamingBotText = (nextText: string) => {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.id === botMsgId);
+            if (!exists) {
+              return [...prev, { ...initialBotMsg, text: nextText }];
+            }
+            return prev.map((m) =>
+              m.id === botMsgId ? { ...m, text: nextText } : m
+            );
+          });
+        };
+
+        // Try ultra-low-latency SSE streaming first, with clean timeout + warmup-safe unary /api/chat fallback
+        let phraseBuf = '';
+        const streamTimeout = window.setTimeout(
+          () => turnAbort.abort(new Error('timeout')),
+          networkTier === 'slow' ? 40_000 : 34_000
+        );
+
+        try {
+          const streamRes = await fetch('/api/chat/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: turnAbort.signal,
+            body: requestBody,
+          });
+
+          const contentType = streamRes.headers.get('content-type') || '';
+          if (!streamRes.ok || !streamRes.body || !contentType.includes('text/event-stream')) {
+            const parsedErr = await safeParseResponseJson(streamRes);
+            const err = new Error(
+              parsedErr.errorMessage || 'تعذر بدء البث المباشر للرد.'
+            ) as Error & { status?: number; isHtmlError?: boolean };
+            err.status = parsedErr.status;
+            err.isHtmlError = parsedErr.isHtmlError;
+            throw err;
+          }
+
+          const reader = streamRes.body.getReader();
+          const decoder = new TextDecoder();
+          let sseBuf = '';
+
+          const handleSseBlock = (block: string) => {
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            const dataStr = dataLines.join('\n').trim();
+            if (!dataStr) return;
+
+            const parsed = safeParseJsonText<{
+              delta?: string;
+              animation?: AnimationState;
+              emotion?: EmotionState;
+              sources?: SearchSource[];
+              usedSearch?: boolean;
+              error?: string;
+              status?: number;
+            }>(dataStr);
+            if (!parsed.ok) return;
+
+            if (eventName === 'error') {
+              const err = new Error(parsed.data.error || 'تعذر إكمال الرد.') as Error & {
+                status?: number;
+              };
+              err.status = parsed.data.status;
+              throw err;
+            }
+
+            if (eventName === 'chunk' && parsed.data.delta) {
+              if (firstTextMs === undefined) {
+                firstTextMs = Math.round(performance.now() - startedAt);
+                reportLatencySample(firstTextMs);
+                setRobotMode('talking');
+                setAnimation('talking');
+                setEmotion('happy');
+              }
+              fullReply += parsed.data.delta;
+              upsertStreamingBotText(fullReply);
+
+              phraseBuf += parsed.data.delta;
+              let extracted = extractSpeakablePhrase(phraseBuf, false);
+              while (extracted.phrase) {
+                speechSession.enqueuePhrase(extracted.phrase);
+                phraseBuf = extracted.rest;
+                extracted = extractSpeakablePhrase(phraseBuf, false);
+              }
+            }
+
+            if (eventName === 'done') {
+              if (parsed.data.animation) botAnim = parsed.data.animation;
+              if (parsed.data.emotion) botEmotion = parsed.data.emotion;
+              if (Array.isArray(parsed.data.sources)) sources = parsed.data.sources;
+              if (typeof parsed.data.usedSearch === 'boolean') {
+                usedSearch = parsed.data.usedSearch;
+              }
+            }
+          };
+
+          while (true) {
+            if (turnAbort.signal.aborted || turnSeq !== activeTurnSeqRef.current) {
+              reader.cancel().catch(() => {});
+              break;
+            }
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseBuf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+            let sepIdx: number;
+            while ((sepIdx = sseBuf.indexOf('\n\n')) !== -1) {
+              const block = sseBuf.slice(0, sepIdx).trim();
+              sseBuf = sseBuf.slice(sepIdx + 2);
+              if (block) handleSseBlock(block);
+            }
+          }
+          if (sseBuf.trim()) {
+            handleSseBlock(sseBuf.trim());
+          }
+        } catch (streamErr) {
+          speechSession.abort();
+          if (turnSeq !== activeTurnSeqRef.current) return;
+          if (turnAbort.signal.aborted && !String(turnAbort.signal.reason || '').includes('timeout')) {
+            return;
+          }
+          const errStatus = (streamErr as { status?: number })?.status ?? 0;
+          const isHtmlErr = Boolean((streamErr as { isHtmlError?: boolean })?.isHtmlError);
+          // Non-retryable client/key errors (400/403/429/503 API key missing JSON) surface immediately
+          if (
+            !isHtmlErr &&
+            (errStatus === 400 ||
+              errStatus === 403 ||
+              errStatus === 429 ||
+              isMissingApiKeyError(errStatus, (streamErr as Error).message))
+          ) {
+            throw streamErr;
+          }
+
+          // Otherwise fall back seamlessly to unary /api/chat with HTML-warmup & weak-network retries
+          if (!fullReply.trim()) {
+            usedUnaryFallback = true;
+            if (isHtmlErr) {
+              setServerWarming(true);
+            }
+            const parsed = await fetchJsonWithWarmupRetry<{
+              reply?: string;
+              animation?: AnimationState;
+              emotion?: EmotionState;
+              sources?: SearchSource[];
+              usedSearch?: boolean;
+            }>(
+              '/api/chat',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: requestBody,
+                timeoutMs: 22_000,
+                maxRetries: 2,
+                retryDelayMs: 1200,
+              },
+              turnAbort.signal
+            );
+            setServerWarming(false);
+
+            if (!parsed.ok || !parsed.data) {
+              throw new Error(
+                parsed.errorMessage || 'تعذر الحصول على رد من الذكاء الاصطناعي.'
+              );
+            }
+
+            firstTextMs = Math.round(performance.now() - startedAt);
+            reportLatencySample(firstTextMs);
+            fullReply = parsed.data.reply?.trim() || 'أهلاً بك!';
+            botAnim = parsed.data.animation || 'talking';
+            botEmotion = parsed.data.emotion || 'happy';
+            sources = parsed.data.sources ?? [];
+            usedSearch = Boolean(parsed.data.usedSearch);
+          } else {
+            throw streamErr;
+          }
+        } finally {
+          window.clearTimeout(streamTimeout);
         }
 
-        const botAnim: AnimationState = data.animation || 'talking';
-        const botEmotion: EmotionState = data.emotion || 'happy';
-        const replyText = data.reply || 'أهلاً بك!';
+        if (turnSeq !== activeTurnSeqRef.current) {
+          speechSession.abort();
+          return;
+        }
+
+        const finalReply = fullReply.trim() || 'أهلاً بك! كيف يمكنني مساعدتك اليوم؟';
+        lastFailedTurnRef.current = null;
 
         setAnimation(botAnim);
         setEmotion(botEmotion);
         setRobotMode('talking');
 
-        const botMsg: ChatMessage = {
-          id: makeId('msg'),
+        const finalBotMsg: ChatMessage = {
+          id: botMsgId,
           role: 'assistant',
-          text: replyText,
+          text: finalReply,
           animation: botAnim,
           emotion: botEmotion,
-          sources: data.sources ?? [],
-          usedSearch: data.usedSearch,
+          sources,
+          usedSearch,
           timestamp: Date.now(),
+          streaming: false,
+          latency: {
+            firstTextMs,
+            totalMs: Math.round(performance.now() - startedAt),
+          },
         };
 
-        setMessages((prev) => [...prev, botMsg]);
-        await persistTurnIfAllowed(userMsg, botMsg);
+        setMessages([...priorMessages, userMsg, finalBotMsg]);
+        await persistTurnIfAllowed(priorMessages, userMsg, finalBotMsg);
 
-        // Automatically speak every answer aloud with lip sync (zero duplicate calls)
-        await audioEngine.speakText(replyText, undefined, botEmotion, botMsg.id);
+        if (usedUnaryFallback) {
+          await audioEngine.speakText(finalReply, undefined, botEmotion, botMsgId);
+        } else {
+          const tail = extractSpeakablePhrase(phraseBuf, true);
+          if (tail.phrase) {
+            speechSession.enqueuePhrase(tail.phrase);
+          }
+          await speechSession.finish();
+        }
+
+        if (turnSeq !== activeTurnSeqRef.current) return;
 
         if (botAnim === 'talking' || botAnim === 'searching') {
           setAnimation('idle');
@@ -561,15 +894,32 @@ export default function App() {
           audioEngine.startRecording();
         }
       } catch (err) {
+        if (turnSeq !== activeTurnSeqRef.current) return;
+        const turnAbortReason = String(turnAbort.signal.reason || '');
+        const isUserCancelled =
+          turnAbort.signal.aborted && !turnAbortReason.includes('timeout');
+        if ((err as Error).name === 'AbortError' && isUserCancelled) {
+          return;
+        }
+        const isTimeoutErr =
+          turnAbortReason.includes('timeout') ||
+          (err as Error).name === 'AbortError' ||
+          /timeout/i.test((err as Error)?.message || '');
         setAnimation('error');
         setEmotion('error');
         setRobotMode('error');
-        setErrorBanner(
-          err instanceof Error ? err.message : 'حدث خطأ أثناء الاتصال بالمساعد.'
-        );
+        const msg = isTimeoutErr
+          ? 'انتهت مهلة الاتصال بالخادم بسبب ضعف الشبكة. اضغط إعادة المحاولة.'
+          : err instanceof TypeError
+            ? 'تعذر الوصول إلى الخادم. تحقق من اتصالك بالإنترنت ثم أعد المحاولة.'
+            : err instanceof Error
+              ? err.message
+              : 'حدث خطأ أثناء الاتصال بالمساعد.';
+        setErrorBanner(msg);
       } finally {
-        setIsSending(false);
-        inFlightRef.current = false;
+        if (turnSeq === activeTurnSeqRef.current) {
+          setIsSending(false);
+        }
       }
     },
     [
@@ -577,12 +927,26 @@ export default function App() {
       handleTriggerAnimation,
       handleUpdateSettings,
       isOnline,
+      networkTier,
       pendingImage,
       persistTurnIfAllowed,
+      reportLatencySample,
     ]
   );
 
   processInputRef.current = processUserMessage;
+
+  const handleRetryLastFailed = useCallback(() => {
+    const failed = lastFailedTurnRef.current;
+    if (!failed) return;
+    setErrorBanner(null);
+    void processUserMessage(
+      failed.text,
+      failed.forceSearch,
+      failed.fromVoice,
+      failed.image
+    );
+  }, [processUserMessage]);
 
   const handlePreviewVoice = useCallback(
     async (voiceId: VoiceId) => {
@@ -606,9 +970,10 @@ export default function App() {
   );
 
   const cancelAllProcessing = useCallback(() => {
+    activeTurnSeqRef.current += 1;
+    chatAbortRef.current?.abort();
     audioEngine.stopSpeaking();
     audioEngine.stopRecording();
-    inFlightRef.current = false;
     setIsSending(false);
     setErrorBanner(null);
   }, [audioEngine]);
@@ -791,20 +1156,32 @@ export default function App() {
               </span>
             </div>
             {errorBanner && (
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorBanner(null);
-                  if (robotMode === 'error') {
-                    setRobotMode('idle');
-                    setAnimation('idle');
-                    setEmotion('neutral');
-                  }
-                }}
-                className="text-amber-300 hover:text-white font-bold shrink-0"
-              >
-                إغلاق
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {lastFailedTurnRef.current && isOnline && (
+                  <button
+                    type="button"
+                    onClick={handleRetryLastFailed}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-400/20 text-amber-200 hover:bg-amber-400/35 font-bold cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>إعادة المحاولة</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorBanner(null);
+                    if (robotMode === 'error') {
+                      setRobotMode('idle');
+                      setAnimation('idle');
+                      setEmotion('neutral');
+                    }
+                  }}
+                  className="text-amber-300 hover:text-white font-bold cursor-pointer"
+                >
+                  إغلاق
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -933,6 +1310,40 @@ export default function App() {
                 أنا هنا، ماذا تريد أن نفعل اليوم؟
               </p>
             </>
+          ) : lastAssistantMessage?.streaming && lastAssistantMessage.text ? (
+            <div className="space-y-1.5">
+              <p className="text-[15px] sm:text-base font-semibold text-white line-clamp-3 leading-relaxed drop-shadow-[0_1px_8px_rgba(0,0,0,0.85)]">
+                {lastAssistantMessage.text}
+              </p>
+              <div className="flex items-center justify-center gap-3 text-xs text-white/80 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)]">
+                {audioEngine.isSpeaking && (
+                  <button
+                    type="button"
+                    onClick={audioEngine.togglePauseSpeaking}
+                    className="inline-flex items-center gap-1 hover:text-white font-semibold cursor-pointer"
+                  >
+                    {audioEngine.isPaused ? (
+                      <>
+                        <Play className="w-3 h-3" />
+                        <span>متابعة الصوت</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3" />
+                        <span>إيقاف مؤقت</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowTranscript(true)}
+                  className="hover:text-white font-semibold cursor-pointer"
+                >
+                  عرض النص كاملاً
+                </button>
+              </div>
+            </div>
           ) : isSending || audioEngine.isRecording || audioEngine.isLiveConnected || audioEngine.isTranscribing ? (
             <>
               <h1 className="text-[22px] sm:text-[24px] font-bold text-white leading-snug drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
@@ -942,7 +1353,9 @@ export default function App() {
                     ? 'أنا أستمع إليك...'
                     : audioEngine.isLiveConnected
                       ? 'محادثة صوتية مباشرة'
-                      : MODE_LABELS[robotMode]}
+                      : serverWarming
+                        ? 'جاري تجهيز الخادم والاتصال...'
+                        : MODE_LABELS[robotMode]}
               </h1>
               <p className="mt-1.5 text-[14px] font-medium text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
                 {currentAnimLabel} · {currentVoiceLabel}
@@ -954,19 +1367,39 @@ export default function App() {
                 {lastAssistantMessage.text}
               </p>
               <div className="flex items-center justify-center gap-3 text-xs text-white/80 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)]">
-                <button
-                  type="button"
-                  onClick={() => handleReplayMessage(lastAssistantMessage)}
-                  className="inline-flex items-center gap-1 hover:text-white font-semibold"
-                >
-                  <Play className="w-3 h-3" />
-                  <span>إعادة الصوت</span>
-                </button>
+                {audioEngine.isSpeaking ? (
+                  <button
+                    type="button"
+                    onClick={audioEngine.togglePauseSpeaking}
+                    className="inline-flex items-center gap-1 hover:text-white font-semibold cursor-pointer"
+                  >
+                    {audioEngine.isPaused ? (
+                      <>
+                        <Play className="w-3 h-3" />
+                        <span>متابعة الصوت</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3" />
+                        <span>إيقاف مؤقت</span>
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleReplayMessage(lastAssistantMessage)}
+                    className="inline-flex items-center gap-1 hover:text-white font-semibold cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>إعادة الصوت</span>
+                  </button>
+                )}
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
                   onClick={() => setShowTranscript(true)}
-                  className="hover:text-white font-semibold"
+                  className="hover:text-white font-semibold cursor-pointer"
                 >
                   عرض التفاصيل
                 </button>
@@ -1257,7 +1690,15 @@ export default function App() {
               </button>
 
               {/* Rightmost Blue Action Button: Stop Speech | Send Message | Live Voice Mode */}
-              {audioEngine.isSpeaking ? (
+              {inputText.trim() || pendingImage ? (
+                <button
+                  type="submit"
+                  aria-label="إرسال"
+                  className="w-[46px] h-[46px] rounded-full bg-[#1f8bff] text-white flex items-center justify-center hover:bg-[#3497ff] transition-colors shrink-0 cursor-pointer"
+                >
+                  <Send className="w-5 h-5" />
+                </button>
+              ) : audioEngine.isSpeaking ? (
                 <button
                   type="button"
                   onClick={audioEngine.stopSpeaking}
@@ -1265,15 +1706,6 @@ export default function App() {
                   className="w-[46px] h-[46px] rounded-full bg-amber-400 text-slate-950 flex items-center justify-center hover:bg-amber-300 transition-colors shrink-0 cursor-pointer"
                 >
                   <Square className="w-5 h-5" />
-                </button>
-              ) : inputText.trim() || pendingImage ? (
-                <button
-                  type="submit"
-                  disabled={isSending}
-                  aria-label="إرسال"
-                  className="w-[46px] h-[46px] rounded-full bg-[#1f8bff] text-white flex items-center justify-center hover:bg-[#3497ff] disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
-                >
-                  <Send className="w-5 h-5" />
                 </button>
               ) : (
                 <button
