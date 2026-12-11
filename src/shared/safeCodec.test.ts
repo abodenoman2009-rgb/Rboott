@@ -124,3 +124,40 @@ test('fetchJsonWithWarmupRetry does not retry non-warmup missing GEMINI_API_KEY 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('fetchJsonWithWarmupRetry invokes onWarmupRetry and recovers after 502/503 HTML startup pages', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let warmupSignals = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls <= 3) {
+      return new Response('<!doctype html><html><body>503 Service Unavailable</body></html>', {
+        status: 503,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return new Response(JSON.stringify({ reply: 'أهلاً بك!' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const result = await fetchJsonWithWarmupRetry<{ reply: string }>('/api/chat', {
+      method: 'POST',
+      maxRetries: 4,
+      retryDelayMs: 5,
+      onWarmupRetry: () => {
+        warmupSignals += 1;
+      },
+    });
+    assert.equal(calls, 4);
+    assert.equal(warmupSignals, 3);
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.reply, 'أهلاً بك!');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

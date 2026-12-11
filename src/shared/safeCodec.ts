@@ -213,6 +213,7 @@ export async function safeParseResponseJson<T>(
   data: T | null;
   errorMessage: string | null;
   isHtmlError?: boolean;
+  isWarmupError?: boolean;
 }> {
   let rawText = '';
   const contentType = res.headers?.get?.('content-type') || '';
@@ -230,14 +231,21 @@ export async function safeParseResponseJson<T>(
   const parsed = safeParseJsonText<T & { error?: string }>(rawText, contentType);
   if (!parsed.ok) {
     if (parsed.isHtml) {
-      const isWarmup = /Starting Server|Please wait while your application starts/i.test(rawText);
+      const isWarmup =
+        /Starting Server|Please wait while your application starts|Application is starting|Service Unavailable|Bad Gateway|Gateway Timeout/i.test(
+          rawText
+        ) ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
       return {
         ok: false,
         status: res.status,
         data: null,
         isHtmlError: true,
+        isWarmupError: isWarmup,
         errorMessage: isWarmup
-          ? 'الخادم قيد التشغيل الآن، جارٍ إعادة المحاولة...'
+          ? 'الخادم ما زال قيد التشغيل والتجهيز. انتظر بضع ثوانٍ ثم اضغط إعادة المحاولة.'
           : `استجاب الخادم بصفحة HTML بدلاً من JSON (${res.status}). تأكد من تشغيل مسار /api على الخادم.`,
       };
     }
@@ -246,6 +254,7 @@ export async function safeParseResponseJson<T>(
       status: res.status,
       data: null,
       isHtmlError: false,
+      isWarmupError: false,
       errorMessage:
         res.status >= 500
           ? `خطأ مؤقت في الخادم (${res.status}). حاول مرة أخرى.`
@@ -261,6 +270,7 @@ export async function safeParseResponseJson<T>(
       status: res.status,
       data: parsed.data,
       isHtmlError: false,
+      isWarmupError: false,
       errorMessage:
         (typeof parsed.data?.error === 'string' && parsed.data.error.trim()) ||
         `تعذر إكمال الطلب (${res.status}).`,
@@ -273,6 +283,7 @@ export async function safeParseResponseJson<T>(
     data: parsed.data,
     errorMessage: null,
     isHtmlError: false,
+    isWarmupError: false,
   };
 }
 
@@ -299,7 +310,12 @@ export async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<
 
 export async function fetchJsonWithWarmupRetry<T>(
   input: RequestInfo | URL,
-  init: RequestInit & { timeoutMs?: number; maxRetries?: number; retryDelayMs?: number } = {},
+  init: RequestInit & {
+    timeoutMs?: number;
+    maxRetries?: number;
+    retryDelayMs?: number;
+    onWarmupRetry?: () => void;
+  } = {},
   parentSignal?: AbortSignal
 ): Promise<{
   ok: boolean;
@@ -307,20 +323,29 @@ export async function fetchJsonWithWarmupRetry<T>(
   data: T | null;
   errorMessage: string | null;
   isHtmlError?: boolean;
+  isWarmupError?: boolean;
 }> {
-  const { timeoutMs = 22_000, maxRetries = 2, retryDelayMs = 1100, ...fetchInit } = init;
+  const {
+    timeoutMs = 22_000,
+    maxRetries = 2,
+    retryDelayMs = 1100,
+    onWarmupRetry,
+    ...fetchInit
+  } = init;
   let lastResult: {
     ok: boolean;
     status: number;
     data: T | null;
     errorMessage: string | null;
     isHtmlError?: boolean;
+    isWarmupError?: boolean;
   } = {
     ok: false,
     status: 0,
     data: null,
     errorMessage: 'تعذر الاتصال بالخادم.',
     isHtmlError: false,
+    isWarmupError: false,
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -356,6 +381,9 @@ export async function fetchJsonWithWarmupRetry<T>(
       if (!shouldRetry) {
         return parsed;
       }
+      if (parsed.isHtmlError || parsed.isWarmupError) {
+        onWarmupRetry?.();
+      }
     } catch (err) {
       if (parentSignal?.aborted) {
         throw err;
@@ -368,8 +396,10 @@ export async function fetchJsonWithWarmupRetry<T>(
       parentSignal?.removeEventListener('abort', onParentAbort);
     }
 
-    await sleepWithAbort(retryDelayMs * (attempt + 1), parentSignal);
+    const delayMs = Math.min(2500, retryDelayMs * (attempt + 1));
+    await sleepWithAbort(delayMs, parentSignal);
   }
 
   return lastResult;
 }
+

@@ -44,6 +44,7 @@ function getGeminiApiKey(): string {
   return (
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
     process.env.API_KEY ||
     ''
   ).trim();
@@ -299,7 +300,8 @@ function buildSystemInstruction(
   usedSearch: boolean,
   hasImage: boolean,
   contextSummary = '',
-  networkTier: NetworkTier = 'fast'
+  networkTier: NetworkTier = 'fast',
+  searchFallbackUnavailable = false
 ): string {
   const dialectInfo =
     ARABIC_DIALECTS.find((d) => d.id === dialect) ?? ARABIC_DIALECTS[0];
@@ -316,9 +318,11 @@ function buildSystemInstruction(
       ? ''
       : `Arabic Dialect Rule: ${dialectInfo.promptHint} If the user speaks a specific Yemeni sub-dialect (Sanaani / Adeni / Taizi), Saudi, Egyptian, Gulf, Levantine, Iraqi, or Moroccan dialect, mirror their exact dialect naturally and respectfully.`;
 
-  const searchDirective = usedSearch
-    ? 'Live Web Search Grounding IS ACTIVE for this request. Summarize real search findings clearly and concisely, compare key facts when helpful, explicitly distinguish confirmed facts from uncertain claims, and NEVER claim to have opened a blocked/private page or invent URLs.'
-    : 'No live web search was invoked for this turn; answer directly from your knowledge and never claim you browsed a live webpage if you did not.';
+  const searchDirective = searchFallbackUnavailable
+    ? 'Live Web Search could not be reached for this turn. Briefly inform the user that live web search is temporarily unavailable right now, answer cautiously from general knowledge if appropriate, and NEVER invent URLs or claim live lookup.'
+    : usedSearch
+      ? 'Live Web Search Grounding IS ACTIVE for this request. Summarize real search findings clearly and concisely, compare key facts when helpful, explicitly distinguish confirmed facts from uncertain claims, and NEVER claim to have opened a blocked/private page or invent URLs.'
+      : 'No live web search was invoked for this turn; answer directly from your knowledge and never claim you browsed a live webpage if you did not.';
 
   const imageDirective = hasImage
     ? 'The user attached an image. Analyze the visual details accurately, describe what matters, and answer their question directly based on what is actually visible in the image.'
@@ -650,6 +654,19 @@ async function startServer() {
         }
 
         const activeTools = enableTools ? tools : undefined;
+        const activeInstruction =
+          !enableTools && useSearch
+            ? buildSystemInstruction(
+                language,
+                dialect,
+                autoDetectLang,
+                false,
+                hasValidImage,
+                typeof contextSummary === 'string' ? contextSummary.slice(0, 600) : '',
+                networkTier,
+                true
+              )
+            : systemInstruction;
 
         try {
           const stream = await ai.models.generateContentStream({
@@ -657,7 +674,7 @@ async function startServer() {
             contents,
             config: {
               abortSignal: attemptAbort.signal,
-              systemInstruction,
+              systemInstruction: activeInstruction,
               ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
               ...(activeTools ? { tools: activeTools } : {}),
             },
@@ -917,10 +934,20 @@ async function startServer() {
         } catch (fallbackErr) {
           if (!useSearch) throw fallbackErr;
           searchSucceeded = false;
+          const fallbackInstruction = buildSystemInstruction(
+            language,
+            dialect,
+            autoDetectLang,
+            false,
+            hasValidImage,
+            typeof contextSummary === 'string' ? contextSummary.slice(0, 600) : '',
+            networkTier,
+            true
+          );
           response = await ai.models.generateContent({
             model: 'gemini-3.5-flash-lite',
             contents,
-            config: { systemInstruction },
+            config: { systemInstruction: fallbackInstruction },
           });
         }
       }
@@ -1563,7 +1590,9 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Robo Baby AI server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Robo Baby AI server listening on http://0.0.0.0:${PORT} | GEMINI_API_KEY=${getGeminiApiKey() ? 'configured' : 'MISSING'}`
+    );
   });
 }
 

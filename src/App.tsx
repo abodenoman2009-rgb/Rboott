@@ -210,11 +210,26 @@ export default function App() {
       try {
         const probe = await fetchJsonWithWarmupRetry<{ ok?: boolean; hasApiKey?: boolean }>(
           '/api/health',
-          { method: 'GET', timeoutMs: 8_000, maxRetries: 2, retryDelayMs: 1200 },
+          {
+            method: 'GET',
+            timeoutMs: 8_000,
+            maxRetries: 6,
+            retryDelayMs: 1200,
+            onWarmupRetry: () => {
+              if (!cancelled) setServerWarming(true);
+            },
+          },
           ctrl.signal
         );
         if (!cancelled) {
-          setServerWarming(!probe.ok && Boolean(probe.isHtmlError));
+          setServerWarming(false);
+          if (probe.ok) {
+            setErrorBanner((prev) => (prev && prev.includes('قيد التشغيل') ? null : prev));
+            setRobotMode((prev) => (prev === 'error' ? 'idle' : prev));
+            if (probe.data && probe.data.hasApiKey === false) {
+              console.warn('[Robo Baby AI] Server is online, but GEMINI_API_KEY is not configured in Settings > Secrets.');
+            }
+          }
         }
       } catch {
         if (!cancelled) {
@@ -805,25 +820,30 @@ export default function App() {
             if (isHtmlErr) {
               setServerWarming(true);
             }
-            const parsed = await fetchJsonWithWarmupRetry<{
-              reply?: string;
-              animation?: AnimationState;
-              emotion?: EmotionState;
-              sources?: SearchSource[];
-              usedSearch?: boolean;
-            }>(
-              '/api/chat',
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: requestBody,
-                timeoutMs: 22_000,
-                maxRetries: 2,
-                retryDelayMs: 1200,
-              },
-              turnAbort.signal
-            );
-            setServerWarming(false);
+            let parsed;
+            try {
+              parsed = await fetchJsonWithWarmupRetry<{
+                reply?: string;
+                animation?: AnimationState;
+                emotion?: EmotionState;
+                sources?: SearchSource[];
+                usedSearch?: boolean;
+              }>(
+                '/api/chat',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: requestBody,
+                  timeoutMs: 22_000,
+                  maxRetries: isHtmlErr ? 5 : 2,
+                  retryDelayMs: 1200,
+                  onWarmupRetry: () => setServerWarming(true),
+                },
+                turnAbort.signal
+              );
+            } finally {
+              setServerWarming(false);
+            }
 
             if (!parsed.ok || !parsed.data) {
               throw new Error(
@@ -891,6 +911,9 @@ export default function App() {
         if (botAnim === 'talking' || botAnim === 'searching') {
           setAnimation('idle');
           setEmotion('happy');
+        } else {
+          setAnimation(botAnim);
+          setEmotion(botEmotion);
         }
         setRobotMode('idle');
 
@@ -905,6 +928,7 @@ export default function App() {
         if ((err as Error).name === 'AbortError' && isUserCancelled) {
           return;
         }
+        console.error('[Robo Baby AI] Chat request failed:', err);
         const isTimeoutErr =
           turnAbortReason.includes('timeout') ||
           (err as Error).name === 'AbortError' ||
