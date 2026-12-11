@@ -572,10 +572,23 @@ function sanitizeChatHistory(
     if (!rawText) continue;
     const role: 'user' | 'model' =
       (item as { role?: unknown }).role === 'assistant' ? 'model' : 'user';
-    normalized.push({
-      role,
-      parts: [{ text: rawText.slice(0, 1500) }],
-    });
+    const textSlice = rawText.slice(0, 1500);
+    if (normalized.length === 0 && role === 'model') {
+      continue;
+    }
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n${textSlice}`.slice(0, 2000);
+    } else {
+      normalized.push({
+        role,
+        parts: [{ text: textSlice }],
+      });
+    }
+  }
+  // Ensure history ends with a model turn before appending the current user turn
+  while (normalized.length > 0 && normalized[normalized.length - 1].role === 'user') {
+    normalized.pop();
   }
   return normalized;
 }
@@ -1166,6 +1179,9 @@ async function startServer() {
               writeSseEvent(res, 'chunk', { delta: finished.remainder });
             }
             const cleanFull = fullVisibleText.trim();
+            if (!emittedAny || !cleanFull) {
+              throw new Error('503 Upstream stream returned no visible text');
+            }
             if (searchCacheKey && cleanFull && collectedSources.length > 0) {
               webSearchCache.set(searchCacheKey, {
                 reply: cleanFull,
@@ -1510,7 +1526,11 @@ async function startServer() {
       const preset = getVoicePreset(voiceId);
       const rawStripped = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim();
       const spokenText = sanitizeTextForSpeech(text) || rawStripped;
-      const cleanText = spokenText.slice(0, 900);
+      const cleanText = spokenText.slice(0, 900).trim();
+      if (!cleanText) {
+        res.status(400).json({ error: 'No speakable text provided.' });
+        return;
+      }
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
           ? ' Joyful, warm, smiling tone.'
@@ -1643,7 +1663,11 @@ async function startServer() {
       const preset = getVoicePreset(voiceId);
       const rawStripped = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim();
       const spokenText = sanitizeTextForSpeech(text) || rawStripped;
-      const cleanText = spokenText.slice(0, 1200);
+      const cleanText = spokenText.slice(0, 1200).trim();
+      if (!cleanText) {
+        res.status(400).json({ error: 'No speakable text provided.' });
+        return;
+      }
 
       const ttsCacheKey = `${preset.id}:${emotion}:${cleanText}`;
       const cachedTts = ttsAudioCache.get(ttsCacheKey);
