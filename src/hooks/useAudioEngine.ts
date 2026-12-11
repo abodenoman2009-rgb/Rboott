@@ -174,8 +174,8 @@ export function useAudioEngine({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const vadRafRef = useRef<number>(0);
-  const recordingCancelledRef = useRef(false);
   const isStartingRecordingRef = useRef(false);
+  const recordingCancelledRef = useRef(false);
 
   // Live API WebSocket refs
   const liveWsRef = useRef<WebSocket | null>(null);
@@ -628,7 +628,7 @@ export function useAudioEngine({
             return;
           }
           const activeVoice = settingsRef.current.voiceId;
-          const markFirstAudio = () => {
+          const fireOnce = () => {
             if (!firedAudio) {
               firedAudio = true;
               onFirstAudio?.();
@@ -645,7 +645,7 @@ export function useAudioEngine({
                 controller.signal,
                 messageId,
                 false,
-                markFirstAudio
+                fireOnce
               );
             } catch (unaryErr) {
               if ((unaryErr as Error).name === 'AbortError' || controller.signal.aborted) return;
@@ -665,22 +665,19 @@ export function useAudioEngine({
               seq,
               controller.signal,
               messageId,
-              markFirstAudio
+              fireOnce
             );
             for (const s of activeSourcesRef.current) {
               lastScheduledSource = s;
             }
           } catch (streamErr) {
             if ((streamErr as Error).name === 'AbortError' || controller.signal.aborted) return;
-            // Do NOT replay the same phrase from the beginning if partial audio already started playing
+            // Never replay from start if audio chunks already reached the speaker
             if ((streamErr as { playedPartialAudio?: boolean })?.playedPartialAudio) {
               failedOnce = true;
-              onErrorRef.current?.(
-                streamErr instanceof Error ? streamErr.message : 'انقطع بث الصوت.'
-              );
               return;
             }
-            // Automatic fallback to unary /api/tts if SSE audio stream failed before playback started
+            // Automatic fallback to unary /api/tts if SSE audio stream failed before first audio
             try {
               await fetchAndPlayUnaryTts(
                 clean,
@@ -690,7 +687,7 @@ export function useAudioEngine({
                 controller.signal,
                 messageId,
                 false,
-                markFirstAudio
+                fireOnce
               );
             } catch (unaryErr) {
               if ((unaryErr as Error).name === 'AbortError' || controller.signal.aborted) return;
@@ -749,10 +746,10 @@ export function useAudioEngine({
       emotion: EmotionState = 'neutral',
       messageId?: string,
       ignoreMute = false
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       const clean = text.trim();
-      if (!clean) return;
-      if (isMutedRef.current && !ignoreMute) return;
+      if (!clean) return true;
+      if (isMutedRef.current && !ignoreMute) return true;
 
       stopSpeaking();
       const seq = ++speechSeqRef.current;
@@ -791,13 +788,15 @@ export function useAudioEngine({
                 check();
               });
             }
-            return;
+            return true;
           } catch (streamErr) {
-            if ((streamErr as Error).name === 'AbortError' || controller.signal.aborted) return;
-            if ((streamErr as { playedPartialAudio?: boolean })?.playedPartialAudio) {
-              throw streamErr;
+            if ((streamErr as Error).name === 'AbortError' || controller.signal.aborted) {
+              return true;
             }
-            // Fall through seamlessly to unary /api/tts
+            if ((streamErr as { playedPartialAudio?: boolean })?.playedPartialAudio) {
+              return true;
+            }
+            // Fall through seamlessly to unary /api/tts before first audio chunk
           }
         }
 
@@ -810,14 +809,16 @@ export function useAudioEngine({
           messageId,
           ignoreMute
         );
+        return true;
       } catch (err) {
-        if ((err as Error).name === 'AbortError') return;
+        if ((err as Error).name === 'AbortError') return true;
         setIsSpeaking(false);
         setIsPaused(false);
         setSpeakingMessageId(null);
         onErrorRef.current?.(
           err instanceof Error ? err.message : 'تعذر تشغيل الصوت.'
         );
+        return false;
       }
     },
     [fetchAndPlayUnaryTts, stopSpeaking, streamTtsPhrase]
@@ -857,7 +858,6 @@ export function useAudioEngine({
     // Unlock WebAudio synchronously on user gesture for iOS Safari auto-playback after reply
     primeAudio();
     stopSpeaking();
-
     recordingCancelledRef.current = false;
     isStartingRecordingRef.current = true;
 
@@ -871,6 +871,8 @@ export function useAudioEngine({
       });
       if (recordingCancelledRef.current) {
         for (const t of stream.getTracks()) t.stop();
+        isStartingRecordingRef.current = false;
+        setIsRecording(false);
         return;
       }
       mediaStreamRef.current = stream;
@@ -1014,9 +1016,11 @@ export function useAudioEngine({
       } else {
         recorder.start(500);
       }
+      isStartingRecordingRef.current = false;
       setIsRecording(true);
       vadRafRef.current = requestAnimationFrame(monitorVad);
     } catch (err) {
+      isStartingRecordingRef.current = false;
       setIsRecording(false);
       const name = (err as DOMException)?.name;
       onErrorRef.current?.(
@@ -1024,12 +1028,10 @@ export function useAudioEngine({
           ? 'تم رفض صلاحية الميكروفون. يرجى السماح بالوصول من إعدادات المتصفح.'
           : name === 'NotFoundError' || name === 'DevicesNotFoundError'
             ? 'لم يتم العثور على ميكروفون متصل بالجهاز.'
-            : name === 'NotReadableError'
-              ? 'الميكروفون قيد الاستخدام من تطبيق آخر.'
+            : name === 'NotReadableError' || name === 'TrackStartError'
+              ? 'الميكروفون مستخدم حالياً من تطبيق آخر أو تعذر الوصول إليه.'
               : 'تعذر تشغيل الميكروفون.'
       );
-    } finally {
-      isStartingRecordingRef.current = false;
     }
   }, [isRecording, isTranscribing, primeAudio, stopRecording, stopSpeaking]);
 
@@ -1117,6 +1119,14 @@ export function useAudioEngine({
             autoGainControl: true,
           },
         });
+        if (!liveDesiredRef.current) {
+          for (const t of stream.getTracks()) t.stop();
+          inputCtx.close().catch(() => {});
+          outputCtx.close().catch(() => {});
+          setIsLiveConnecting(false);
+          setIsReconnecting(false);
+          return;
+        }
         liveStreamRef.current = stream;
 
         await inputCtx.resume().catch(() => {});

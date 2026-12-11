@@ -86,6 +86,17 @@ const MODE_LABELS: Record<RobotStateMode, string> = {
   offline: 'غير متصل بالإنترنت',
 };
 
+const MOVEMENT_ANIMATIONS = new Set<AnimationState>([
+  'walking',
+  'running',
+  'sitting',
+  'standing',
+  'dancing',
+  'waving',
+  'laughing',
+  'sleeping',
+]);
+
 interface PendingImage {
   dataUrl: string;
   base64: string;
@@ -150,8 +161,6 @@ export default function App() {
   messagesRef.current = messages;
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
-  const robotModeRef = useRef(robotMode);
-  robotModeRef.current = robotMode;
   const animationRef = useRef(animation);
   animationRef.current = animation;
 
@@ -273,20 +282,18 @@ export default function App() {
         userMsg.text.slice(0, 60);
 
       if (saveMemory) {
-        const nextConvs = [
-          {
-            id: convId,
-            title,
-            dialect: settingsRef.current.dialect,
-            language: settingsRef.current.language,
-            messageCount: priorMessages.length + 2,
-            lastMessagePreview: botMsg.text.slice(0, 120),
-            updatedAt: Date.now(),
-          },
-          ...conversations.filter((c) => c.id !== convId),
-        ];
-        setConversations(nextConvs);
+        const nextEntry: ConversationSummary = {
+          id: convId,
+          title,
+          dialect: settingsRef.current.dialect,
+          language: settingsRef.current.language,
+          messageCount: priorMessages.length + 2,
+          lastMessagePreview: botMsg.text.slice(0, 120),
+          updatedAt: Date.now(),
+        };
+        setConversations((prev) => [nextEntry, ...prev.filter((c) => c.id !== convId)]);
         const cache = loadLocalCache();
+        const nextConvs = [nextEntry, ...cache.conversations.filter((c) => c.id !== convId)];
         cache.messagesByConv[convId] = [...priorMessages, userMsg, botMsg];
         saveLocalCache(nextConvs, cache.messagesByConv);
       }
@@ -309,7 +316,7 @@ export default function App() {
         }
       }
     },
-    [conversations, saveMemory, user]
+    [saveMemory, user]
   );
 
   const handleLiveUserTranscript = useCallback((text: string, isFinal?: boolean) => {
@@ -373,20 +380,11 @@ export default function App() {
     onLiveAnimation: handleLiveAnimation,
     onError: (msg) => {
       setErrorBanner(msg);
-      const curAnim = animationRef.current;
-      const keepActiveMovement =
-        lastFailedTurnRef.current === null &&
-        curAnim !== 'idle' &&
-        curAnim !== 'thinking' &&
-        curAnim !== 'searching' &&
-        curAnim !== 'listening';
-      if (!keepActiveMovement) {
+      if (!MOVEMENT_ANIMATIONS.has(animationRef.current)) {
         setAnimation('error');
         setEmotion('error');
-        setRobotMode('error');
-      } else {
-        setRobotMode('idle');
       }
+      setRobotMode('error');
     },
   });
 
@@ -464,10 +462,18 @@ export default function App() {
       setAnimation('talking');
       setEmotion(msg.emotion || 'happy');
       setRobotMode('talking');
-      await audioEngine.speakText(msg.text, undefined, msg.emotion, msg.id, true);
-      setAnimation('idle');
-      setEmotion('happy');
-      setRobotMode('idle');
+      const played = await audioEngine.speakText(
+        msg.text,
+        undefined,
+        msg.emotion,
+        msg.id,
+        true
+      );
+      if (played) {
+        setAnimation('idle');
+        setEmotion('happy');
+        setRobotMode('idle');
+      }
     },
     [audioEngine]
   );
@@ -509,7 +515,8 @@ export default function App() {
       rawInput: string,
       forceSearch = false,
       fromVoice = false,
-      overrideImage: PendingImage | null = null
+      overrideImage: PendingImage | null = null,
+      isRetry = false
     ) => {
       const text = rawInput.trim();
       const attachedImage = overrideImage ?? pendingImage;
@@ -526,17 +533,14 @@ export default function App() {
       audioEngine.stopSpeaking();
 
       const displayPrompt = text || 'حلل هذه الصورة واشرح محتواها.';
-      const rawPrior = messagesRef.current.filter((m) => !m.streaming);
-      const lastPrior = rawPrior[rawPrior.length - 1];
-      const isRetryingLastUserMsg = Boolean(
-        lastFailedTurnRef.current &&
-          lastPrior &&
-          lastPrior.role === 'user' &&
-          lastPrior.text === displayPrompt
-      );
-      const priorMessages = isRetryingLastUserMsg ? rawPrior.slice(0, -1) : rawPrior;
+      const rawPriorMessages = messagesRef.current.filter((m) => !m.streaming);
+      const lastPrior = rawPriorMessages[rawPriorMessages.length - 1];
+      const priorMessages =
+        isRetry && lastPrior?.role === 'user' && lastPrior.text === displayPrompt
+          ? rawPriorMessages.slice(0, -1)
+          : rawPriorMessages;
       const userMsg: ChatMessage = {
-        id: isRetryingLastUserMsg && lastPrior ? lastPrior.id : makeId('msg'),
+        id: makeId('msg'),
         role: 'user',
         text: displayPrompt,
         animation: 'listening',
@@ -944,7 +948,8 @@ export default function App() {
       failed.text,
       failed.forceSearch,
       failed.fromVoice,
-      failed.image
+      failed.image,
+      true
     );
   }, [processUserMessage]);
 
@@ -955,16 +960,18 @@ export default function App() {
       setAnimation('talking');
       setEmotion('happy');
       setRobotMode('talking');
-      await audioEngine.speakText(
+      const played = await audioEngine.speakText(
         `مرحباً، أنا رفيقك الذكي ثلاثي الأبعاد، وهذا هو ${preset.labelAr}.`,
         voiceId,
         'happy',
         undefined,
         true
       );
-      setAnimation('idle');
-      setEmotion('happy');
-      setRobotMode('idle');
+      if (played) {
+        setAnimation('idle');
+        setEmotion('happy');
+        setRobotMode('idle');
+      }
     },
     [audioEngine]
   );
@@ -1173,8 +1180,10 @@ export default function App() {
                     setErrorBanner(null);
                     if (robotMode === 'error') {
                       setRobotMode('idle');
-                      setAnimation('idle');
-                      setEmotion('neutral');
+                      if (!MOVEMENT_ANIMATIONS.has(animationRef.current)) {
+                        setAnimation('idle');
+                        setEmotion('neutral');
+                      }
                     }
                   }}
                   className="text-amber-300 hover:text-white font-bold cursor-pointer"

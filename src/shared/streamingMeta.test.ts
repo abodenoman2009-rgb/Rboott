@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMetaTagStripper, extractSpeakablePhrase } from './streamingMeta';
+import {
+  createMetaTagStripper,
+  extractSpeakablePhrase,
+  sanitizeTextForSpeech,
+} from './streamingMeta';
 
 test('createMetaTagStripper strips split ROBO_META tags cleanly without leaking brackets', () => {
   const stripper = createMetaTagStripper();
@@ -44,4 +48,17 @@ test('extractSpeakablePhrase splits at natural sentence endings for low-latency 
   const finalFlush = extractSpeakablePhrase('تمام والحمد لله', true);
   assert.equal(finalFlush.phrase, 'تمام والحمد لله');
   assert.equal(finalFlush.rest, '');
+});
+
+test('sanitizeTextForSpeech cleans markdown, URLs, and ROBO_META for natural TTS', () => {
+  const input =
+    '### **الطقس اليوم**\nالجو مشمس في [الرياض](https://weather.example.com/riyadh).\n- الحرارة: `32` درجة\nhttps://example.org/details\n[ROBO_META:{"animation":"happy","emotion":"happy"}]';
+  const cleaned = sanitizeTextForSpeech(input);
+  assert.equal(cleaned.includes('ROBO_META'), false);
+  assert.equal(cleaned.includes('https://'), false);
+  assert.equal(cleaned.includes('**'), false);
+  assert.equal(cleaned.includes('`'), false);
+  assert.equal(cleaned.includes('الطقس اليوم'), true);
+  assert.equal(cleaned.includes('الرياض'), true);
+  assert.equal(cleaned.includes('32'), true);
 });

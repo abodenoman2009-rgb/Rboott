@@ -21,7 +21,7 @@ import {
   getVoicePreset,
 } from './src/shared/catalog.ts';
 import { shouldTriggerWebSearch } from './src/shared/commands.ts';
-import { createMetaTagStripper } from './src/shared/streamingMeta.ts';
+import { createMetaTagStripper, sanitizeTextForSpeech } from './src/shared/streamingMeta.ts';
 import {
   base64ToUint8Array,
   isWavBytes,
@@ -986,7 +986,9 @@ async function startServer() {
       }
 
       const preset = getVoicePreset(voiceId);
-      const cleanText = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim().slice(0, 900);
+      const rawStripped = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim();
+      const spokenText = sanitizeTextForSpeech(text) || rawStripped;
+      const cleanText = spokenText.slice(0, 900);
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
           ? ' Joyful, warm, smiling tone.'
@@ -1117,7 +1119,9 @@ async function startServer() {
       }
 
       const preset = getVoicePreset(voiceId);
-      const cleanText = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim().slice(0, 1200);
+      const rawStripped = text.replace(/\[ROBO_META:[\s\S]*?\]/g, '').trim();
+      const spokenText = sanitizeTextForSpeech(text) || rawStripped;
+      const cleanText = spokenText.slice(0, 1200);
       const emotionStyle =
         emotion === 'laughing' || emotion === 'happy'
           ? ' Joyful, warm, smiling tone.'

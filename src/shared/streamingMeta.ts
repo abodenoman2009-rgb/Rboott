@@ -182,3 +182,34 @@ export function extractSpeakablePhrase(
 
   return { phrase: null, rest: text };
 }
+
+export function sanitizeTextForSpeech(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    // Remove complete or trailing ROBO_META tags
+    .replace(/\[ROBO_META:[\s\S]*?(?:\]|$)/g, ' ')
+    // Replace fenced code block markers with natural pause
+    .replace(/```[\s\S]*?```/g, ' ')
+    // Convert markdown links [label](url) to label
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:|#)[^)]*\)/gi, '$1')
+    // Remove bare URLs so TTS does not read https-colon-slash-slash
+    .replace(/https?:\/\/[^\s<>)\]]+/gi, ' ')
+    .replace(/\bwww\.[^\s<>)\]]+/gi, ' ')
+    // Remove markdown headings, blockquotes, bold/italic/strike/inline-code markers
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*>[ \t]?/gm, '')
+    .replace(/^[ \t]*[-*•+][ \t]+/gm, '، ')
+    .replace(/[`*_~]/g, '')
+    // Normalize newlines into gentle sentence pauses
+    .replace(/\r?\n+/g, '. ')
+    // Collapse redundant spaces and repeated punctuation
+    .replace(/\s+([،,.!?؟])/g, '$1')
+    .replace(/([.!؟?])[.!؟?\s]*([.!؟?])+/g, '$1 ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip leading orphaned punctuation like ", " from bullet replacement
+  text = text.replace(/^[،,.\s]+/, '').trim();
+  return text;
+}
+
